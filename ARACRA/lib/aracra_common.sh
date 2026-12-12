@@ -61,14 +61,14 @@ ARACRA_MIN_VERSIONS="star=2.7.10 hisat2=2.2.1 samtools=1.17 fastp=0.23 salmon=1.
 # Usage: aracra_ref_paths "$DB_DIR"  → sets ARACRA_REF_* in the caller's shell.
 aracra_ref_paths() {
     local db="${1:-$ARACRA_DB_DIR}"
-    ARACRA_REF_DIR="${db}/hg38_reference"
+    ARACRA_REF_DIR="${db}/hg38_reference_v50"
     ARACRA_ANN_DIR="${db}/annotations"
     ARACRA_SCREEN_DIR="${db}/fastq_screen_genomes"
 
-    ARACRA_REF_STAR_INDEX="${ARACRA_REF_DIR}/star_index_hg38"
-    ARACRA_REF_HISAT2_INDEX="${ARACRA_REF_DIR}/hisat2_index_hg38/genome_tran"
-    ARACRA_REF_SALMON_INDEX="${ARACRA_REF_DIR}/salmon_index_hg38"
-    ARACRA_REF_GTF="${ARACRA_REF_DIR}/gencode.v44.primary_assembly.annotation.gtf"
+    ARACRA_REF_STAR_INDEX="${ARACRA_REF_DIR}/star_index"
+    ARACRA_REF_HISAT2_INDEX="${ARACRA_REF_DIR}/hisat2_index/genome"
+    ARACRA_REF_SALMON_INDEX="${ARACRA_REF_DIR}/salmon_index"
+    ARACRA_REF_GTF="${ARACRA_REF_DIR}/gencode.v50.primary_assembly.annotation.gtf"
     ARACRA_REF_TX2GENE="${ARACRA_REF_DIR}/tx2gene.csv"
     ARACRA_REF_BED="${ARACRA_ANN_DIR}/hg38_RefSeq.bed"
     ARACRA_REF_HK_BED="${ARACRA_ANN_DIR}/hg38_housekeeping.bed"

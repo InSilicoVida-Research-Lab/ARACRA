@@ -45,7 +45,7 @@ params.use_msigdb          = true
 
 // ── Aligner selection: "star" or "hisat2" ──
 params.aligner          = "star"
-params.hisat2_index     = "${HOME}/databases/hg38_reference/hisat2_index_hg38/genome_tran"
+params.hisat2_index     = "${HOME}/databases/hg38_reference_v50/hisat2_index/genome"
 params.run_hisat2       = false
 params.run_qualimap     = false
 params.run_salmon_pseudo = false
@@ -54,6 +54,10 @@ params.run_salmon_pseudo = false
 params.platform         = "rnaseq"        // "rnaseq" or "temposeq"
 params.temposeq_manifest = null            // BioSpyder manifest CSV
 params.temposeq_star_overhang = 49         // readLength - 1
+// Prebuilt probe STAR index — when set, BUILD_TEMPOSEQ_STAR_INDEX is skipped.
+// The index is identical for any dataset sharing a manifest (e.g. all hWTv2 runs),
+// so building it once and reusing it saves the build step and ~5.6 GB per run.
+params.temposeq_star_index = null
 
 // ── Local FASTQ input (skip download) ──
 params.fastq_dir        = null
@@ -118,6 +122,34 @@ ${!params.fastq_dir && !params.trimmed_dir && !direct_mode ? '║  FASTQ source 
 //  PROCESSES
 // ============================================================
 
+// Locate a sample's local FASTQ file(s). Accepts <sid>_1/_R1/_R1_001 naming and
+// .fastq.gz or .fq.gz; for pre-trimmed input, <sid>_trimmed_* is preferred.
+// Keep in sync with _find_local_fastqs() in aracra_star_app.py.
+def localFastqs(dir, sid, layout, trimmed) {
+    def exts = ['.fastq.gz', '.fq.gz']
+    def pre  = trimmed ? ['_trimmed', ''] : ['']
+    def pick = { List tags ->
+        for (p in pre) { for (t in tags) { for (e in exts) {
+            def f = file("${dir}/${sid}${p}${t}${e}")
+            if (f.exists()) return f
+        } } }
+        return null
+    }
+    if (layout == 'PE') {
+        def r1 = pick(['_1', '_R1', '_R1_001'])
+        def r2 = pick(['_2', '_R2', '_R2_001'])
+        if (!r1 || !r2)
+            error "Paired FASTQs for sample '${sid}' not found in ${dir} " +
+                  "(expected ${sid}_1/_2 or _R1/_R2 with .fastq.gz or .fq.gz)"
+        return [r1, r2]
+    }
+    def r = pick(['', '_1', '_R1', '_R1_001'])
+    if (!r)
+        error "FASTQ for sample '${sid}' not found in ${dir} " +
+              "(expected ${sid}.fastq.gz / ${sid}_1.fastq.gz or .fq.gz)"
+    return [r]
+}
+
 process PARSE_METADATA {
     label 'minimal'
     publishDir "${params.outdir}/metadata", mode: 'copy'
@@ -131,9 +163,14 @@ process PARSE_METADATA {
     """
     #!/usr/bin/env python3
     import openpyxl, csv
-    wb = openpyxl.load_workbook("${metadata}", read_only=True)
-    ws = wb.active
-    rows = list(ws.iter_rows(values_only=True))
+    # the app saves uploaded .csv metadata (and pasted-accession stubs) as CSV
+    if "${metadata}".lower().endswith(".csv"):
+        with open("${metadata}", newline="", encoding="utf-8-sig") as fh:
+            rows = [tuple(v if v != "" else None for v in r) for r in csv.reader(fh)]
+    else:
+        wb = openpyxl.load_workbook("${metadata}", read_only=True)
+        ws = wb.active
+        rows = list(ws.iter_rows(values_only=True))
     header = [str(h).strip() for h in rows[0]]
     sample_col = 0
     for i, h in enumerate(header):
@@ -187,7 +224,8 @@ process FASTP {
     label 'pre_qc'
     tag "${sample_id}"
     publishDir "${params.outdir}/qc/fastp", mode: 'copy', pattern: "*.{html,json}"
-    publishDir "${params.outdir}/trimmed", mode: 'copy', pattern: "*_trimmed*"
+    // hard link, not copy: same data as the work dir without using the disk twice
+    publishDir "${params.outdir}/trimmed", mode: 'link', pattern: "*_trimmed*"
 
     input:  tuple val(sample_id), path(reads)
     output:
@@ -200,6 +238,7 @@ process FASTP {
         """
         fastp -i ${reads[0]} -I ${reads[1]} \
             -o ${sample_id}_trimmed_1.fastq.gz -O ${sample_id}_trimmed_2.fastq.gz \
+            --detect_adapter_for_pe \
             -h ${sample_id}_fastp.html -j ${sample_id}_fastp.json --thread ${task.cpus}
         """
     else
@@ -259,7 +298,7 @@ process STAR_REMOVE_GENOME {
 process STAR_ALIGN {
     label 'heavy'
     tag "${sample_id}"
-    publishDir "${params.outdir}/star", mode: 'copy'
+    publishDir "${params.outdir}/star", mode: 'link'
     errorStrategy { task.attempt <= 1 ? 'retry' : 'finish' }
     maxRetries 1
 
@@ -287,6 +326,11 @@ process STAR_ALIGN {
         --outSAMunmapped Within \
         --quantMode GeneCounts \
         --limitBAMsortRAM ${params.star_ram}
+
+    # STAR exits 0 even when the BAM could not be written completely (e.g. disk
+    # full) — fail here so the task is retried instead of breaking indexing later
+    samtools quickcheck -v ${sample_id}_Aligned.sortedByCoord.out.bam || {
+        echo "ERROR: truncated BAM for ${sample_id} — check free disk space" >&2; exit 1; }
     """
 }
 
@@ -344,7 +388,7 @@ process QC_EXPRESSION_CHECK {
 process HISAT2_ALIGN {
     label 'heavy'
     tag "${sample_id}"
-    publishDir "${params.outdir}/hisat2", mode: 'copy'
+    publishDir "${params.outdir}/hisat2", mode: 'link'
     errorStrategy { task.attempt <= 1 ? 'retry' : 'finish' }
     maxRetries 1
 
@@ -365,13 +409,16 @@ process HISAT2_ALIGN {
         --summary-file ${sample_id}_align_summary.txt \
     | samtools sort -@ ${task.cpus} -m ${sort_mb}M \
         -T ${sample_id}_tmp -o ${sample_id}_sorted.bam
+
+    samtools quickcheck -v ${sample_id}_sorted.bam || {
+        echo "ERROR: truncated BAM for ${sample_id} — check free disk space" >&2; exit 1; }
     """
 }
 
 process SAMTOOLS_INDEX {
     label 'post_align'
     tag "${sample_id}"
-    publishDir "${params.outdir}/${params.aligner}", mode: 'copy'
+    publishDir "${params.outdir}/${params.aligner}", mode: 'link'
 
     input:  tuple val(sample_id), path(bam)
     output: tuple val(sample_id), path(bam), path("${bam}.bai"), emit: indexed_bam
@@ -425,8 +472,11 @@ process INFER_STRANDEDNESS {
     """
     infer_experiment.py -r ${params.housekeeping_bed} -i ${bam} > ${sample_id}_strandedness.txt
 
-    FRAC_REVERSE=\$(grep '+-,-+' ${sample_id}_strandedness.txt | awk '{print \$NF}')
-    FRAC_FORWARD=\$(grep '++,--' ${sample_id}_strandedness.txt | awk '{print \$NF}')
+    # RSeQC labels: SE "++,--" / "+-,-+"; PE "1++,1--,2+-,2-+" / "1+-,1-+,2++,2--"
+    FRAC_FORWARD=\$(grep -E '"(\\+\\+,--|1\\+\\+,1--,2\\+-,2-\\+)"' ${sample_id}_strandedness.txt | awk '{print \$NF}')
+    FRAC_REVERSE=\$(grep -E '"(\\+-,-\\+|1\\+-,1-\\+,2\\+\\+,2--)"' ${sample_id}_strandedness.txt | awk '{print \$NF}')
+    FRAC_FORWARD=\${FRAC_FORWARD:-0}
+    FRAC_REVERSE=\${FRAC_REVERSE:-0}
 
     if (( \$(echo "\$FRAC_REVERSE > 0.75" | bc -l) )); then
         STRAND_FEATURECOUNTS="2"
@@ -615,8 +665,8 @@ process MERGE_SALMON_PSEUDO {
     explicit = "${params.tx2gene}"
     if explicit and explicit != "null":
         tx2gene_candidates.append(explicit)
-    tx2gene_candidates.append("${params.gtf}".replace(".gtf","") + "/../tx2gene.csv")
-    tx2gene_candidates.append(os.path.expanduser("~/databases/hg38_reference/tx2gene.csv"))
+    tx2gene_candidates.append(os.path.join(os.path.dirname("${params.gtf}"), "tx2gene.csv"))
+    tx2gene_candidates.append(os.path.expanduser("~/databases/hg38_reference_v50/tx2gene.csv"))
 
     tx2gene = {}
     for path in tx2gene_candidates:
@@ -711,7 +761,7 @@ process MAKE_COUNT_MATRIX {
             if line.startswith("#"): continue
             parts = line.strip().split("\\t")
             if parts[0] == "Geneid":
-                samples = [re.sub(r'_Aligned.*','',c.split("/")[-1]) for c in parts[6:]]
+                samples = [re.sub(r'(_Aligned.*|_sorted\\.bam)\$','',c.split("/")[-1]) for c in parts[6:]]
                 w.writerow(["gene_id"] + samples)
             else:
                 w.writerow([parts[0]] + parts[6:])
@@ -1030,35 +1080,13 @@ workflow {
         // ── Get reads ──────────────────────────────────────────────────────────
         if (params.trimmed_dir) {
             log.info "📂 Using pre-trimmed FASTQs from: ${params.trimmed_dir}"
-            if (params.layout == "PE") {
-                reads_ch = sample_ids_ch.map { sid ->
-                    def r1 = file("${params.trimmed_dir}/${sid}_trimmed_1.fastq.gz")
-                    def r2 = file("${params.trimmed_dir}/${sid}_trimmed_2.fastq.gz")
-                    if (!r1.exists()) r1 = file("${params.trimmed_dir}/${sid}_1.fastq.gz")
-                    if (!r2.exists()) r2 = file("${params.trimmed_dir}/${sid}_2.fastq.gz")
-                    tuple(sid, [r1, r2])
-                }
-            } else {
-                reads_ch = sample_ids_ch.map { sid ->
-                    def r = file("${params.trimmed_dir}/${sid}_trimmed.fastq.gz")
-                    if (!r.exists()) r = file("${params.trimmed_dir}/${sid}.fastq.gz")
-                    tuple(sid, [r])
-                }
+            reads_ch = sample_ids_ch.map { sid ->
+                tuple(sid, localFastqs(params.trimmed_dir, sid, params.layout, true))
             }
         } else if (params.fastq_dir) {
             log.info "📂 Using local FASTQs from: ${params.fastq_dir}"
-            if (params.layout == "PE") {
-                raw_reads_ch = sample_ids_ch.map { sid ->
-                    def r1 = file("${params.fastq_dir}/${sid}_1.fastq.gz")
-                    def r2 = file("${params.fastq_dir}/${sid}_2.fastq.gz")
-                    tuple(sid, [r1, r2])
-                }
-            } else {
-                raw_reads_ch = sample_ids_ch.map { sid ->
-                    def r = file("${params.fastq_dir}/${sid}.fastq.gz")
-                    if (!r.exists()) r = file("${params.fastq_dir}/${sid}_1.fastq.gz")
-                    tuple(sid, [r])
-                }
+            raw_reads_ch = sample_ids_ch.map { sid ->
+                tuple(sid, localFastqs(params.fastq_dir, sid, params.layout, false))
             }
             if (params.run_fastp) {
                 FASTP(raw_reads_ch)
@@ -1095,9 +1123,21 @@ workflow {
 
                 manifest_ch = Channel.fromPath(params.temposeq_manifest)
                 PARSE_TEMPOSEQ_MANIFEST(manifest_ch)
-                BUILD_TEMPOSEQ_STAR_INDEX(PARSE_TEMPOSEQ_MANIFEST.out.probes_fa)
 
-                TEMPOSEQ_STAR_ALIGN(reads_ch, BUILD_TEMPOSEQ_STAR_INDEX.out.index_dir.first())
+                // Reuse a prebuilt probe index when given one, else build it from the manifest
+                if (params.temposeq_star_index) {
+                    def _tsidx = file(params.temposeq_star_index)
+                    if (!_tsidx.exists()) {
+                        error "temposeq_star_index not found: ${params.temposeq_star_index}"
+                    }
+                    log.info "♻️  Reusing prebuilt probe STAR index: ${params.temposeq_star_index}"
+                    temposeq_index_ch = Channel.value(_tsidx)
+                } else {
+                    BUILD_TEMPOSEQ_STAR_INDEX(PARSE_TEMPOSEQ_MANIFEST.out.probes_fa)
+                    temposeq_index_ch = BUILD_TEMPOSEQ_STAR_INDEX.out.index_dir.first()
+                }
+
+                TEMPOSEQ_STAR_ALIGN(reads_ch, temposeq_index_ch)
 
                 // Also create indexed_bam_ch for any QC steps that need it
                 indexed_bam_ch = TEMPOSEQ_STAR_ALIGN.out.bam
@@ -1137,6 +1177,10 @@ workflow {
                 SAMTOOLS_IDXSTATS(indexed_bam_ch)
             }
 
+            // Defaults when strandedness inference is off (e.g. no BED): count
+            // unstranded, let Salmon auto-detect the library type
+            strand_fc_ch     = indexed_bam_ch.map { sid, bam, bai -> tuple(sid, "0") }
+            strand_salmon_ch = indexed_bam_ch.map { sid, bam, bai -> tuple(sid, "A") }
             if (!is_temposeq && params.run_strandedness) {
                 INFER_STRANDEDNESS(indexed_bam_ch)
                 strand_fc_ch     = INFER_STRANDEDNESS.out.strand_fc

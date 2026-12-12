@@ -308,17 +308,18 @@ if [ "$MISSING" -gt 0 ]; then warn "${MISSING} tool(s) missing"; else ok "All to
 # ══════════════════════════════════════════════════════════════════════════════
 # 4. DOWNLOAD REFERENCES
 # ══════════════════════════════════════════════════════════════════════════════
-REF_DIR="${DB_DIR}/hg38_reference"
+GENCODE_RELEASE=50   # GRCh38 + GENCODE annotation; all indexes are built from this release
+REF_DIR="${DB_DIR}/hg38_reference_v${GENCODE_RELEASE}"
 ANN_DIR="${DB_DIR}/annotations"
 SCREEN_DIR="${DB_DIR}/fastq_screen_genomes"
 mkdir -p "$REF_DIR" "$ANN_DIR" "$SCREEN_DIR"
 
 # ── GTF ──
-GTF_FILE="${REF_DIR}/gencode.v44.primary_assembly.annotation.gtf"
+GTF_FILE="${REF_DIR}/gencode.v${GENCODE_RELEASE}.primary_assembly.annotation.gtf"
 if [ ! -s "$GTF_FILE" ]; then
     log "Downloading GTF annotation (~50 MB)..."
     wget -q --show-progress -O "${GTF_FILE}.gz" \
-        "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_44/gencode.v44.primary_assembly.annotation.gtf.gz"
+        "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_${GENCODE_RELEASE}/gencode.v${GENCODE_RELEASE}.primary_assembly.annotation.gtf.gz"
     gunzip -f "${GTF_FILE}.gz"
     ok "GTF: ${GTF_FILE}"
 else
@@ -330,7 +331,7 @@ GENOME_FA="${REF_DIR}/GRCh38.primary_assembly.genome.fa"
 if [ ! -s "$GENOME_FA" ]; then
     log "Downloading genome FASTA (~900 MB)..."
     wget -q --show-progress -O "${GENOME_FA}.gz" \
-        "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_44/GRCh38.primary_assembly.genome.fa.gz"
+        "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_${GENCODE_RELEASE}/GRCh38.primary_assembly.genome.fa.gz"
     gunzip -f "${GENOME_FA}.gz"
     ok "Genome: ${GENOME_FA}"
 else
@@ -338,11 +339,11 @@ else
 fi
 
 # ── Transcriptome FASTA (for Salmon) ──
-TRANSCRIPTOME_FA="${REF_DIR}/gencode.v44.transcripts.fa"
+TRANSCRIPTOME_FA="${REF_DIR}/gencode.v${GENCODE_RELEASE}.transcripts.fa"
 if [ ! -s "$TRANSCRIPTOME_FA" ]; then
     log "Downloading transcriptome FASTA (~300 MB)..."
     wget -q --show-progress -O "${TRANSCRIPTOME_FA}.gz" \
-        "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_44/gencode.v44.transcripts.fa.gz"
+        "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_${GENCODE_RELEASE}/gencode.v${GENCODE_RELEASE}.transcripts.fa.gz"
     gunzip -f "${TRANSCRIPTOME_FA}.gz"
     ok "Transcriptome: ${TRANSCRIPTOME_FA}"
 else
@@ -353,7 +354,7 @@ fi
 # Completion is judged by a file STAR writes last-ish, not by directory
 # existence: mkdir -p runs before the build, so a directory test would report
 # "exists" for every interrupted build and never retry.
-STAR_INDEX_DIR="${REF_DIR}/star_index_hg38"
+STAR_INDEX_DIR="${REF_DIR}/star_index"
 STAR_INDEX_SENTINEL="${STAR_INDEX_DIR}/genomeParameters.txt"
 if [ -s "$STAR_INDEX_SENTINEL" ] && [ -s "${STAR_INDEX_DIR}/SA" ]; then
     ok "STAR index exists: ${STAR_INDEX_DIR}"
@@ -383,27 +384,26 @@ else
 fi
 
 # ── HISAT2 Index ──
-HISAT2_INDEX_DIR="${REF_DIR}/hisat2_index_hg38"
-HISAT2_INDEX_PREFIX="${HISAT2_INDEX_DIR}/genome_tran"
+HISAT2_INDEX_DIR="${REF_DIR}/hisat2_index"
+HISAT2_INDEX_PREFIX="${HISAT2_INDEX_DIR}/genome"
+# Built from the same genome FASTA as STAR, so chromosome names (chr1, ...) match the GENCODE GTF.
+# (The prebuilt grch38_tran index names them 1, 2, ...: featureCounts would then count nothing.)
 if [ -s "${HISAT2_INDEX_PREFIX}.1.ht2" ]; then
     ok "HISAT2 index exists: ${HISAT2_INDEX_PREFIX}"
 elif [ "$SKIP_INDEX" = true ]; then
-    warn "HISAT2 index download skipped (--skip-index)"
+    warn "HISAT2 index build skipped (--skip-index)"
 else
-    log "Downloading HISAT2 pre-built index (~4 GB, ~10-30 min)..."
+    log "Building HISAT2 index from ${GENOME_FA} (~1-2 h, ~8 GB RAM)..."
     mkdir -p "$HISAT2_INDEX_DIR"
-    if wget -q --show-progress -O "${REF_DIR}/grch38_tran.tar.gz" \
-        "https://genome-idx.s3.amazonaws.com/hisat/grch38_tran.tar.gz"; then
-        tar -xzf "${REF_DIR}/grch38_tran.tar.gz" -C "$HISAT2_INDEX_DIR" --strip-components=1
+    if hisat2-build -p "$CPU_CORES" "$GENOME_FA" "$HISAT2_INDEX_PREFIX" > "${REF_DIR}/hisat2_index.log" 2>&1; then
         ok "HISAT2 index: ${HISAT2_INDEX_PREFIX}"
     else
-        warn "HISAT2 index download failed — HISAT2 alignment unavailable"
+        warn "HISAT2 index build failed (see ${REF_DIR}/hisat2_index.log) — HISAT2 alignment unavailable"
     fi
-    rm -f "${REF_DIR}/grch38_tran.tar.gz"
 fi
 
 # ── Salmon Index (with genome decoy for better mapping rates) ──
-SALMON_INDEX_DIR="${REF_DIR}/salmon_index_hg38"
+SALMON_INDEX_DIR="${REF_DIR}/salmon_index"
 SALMON_SENTINEL="${SALMON_INDEX_DIR}/info.json"
 if [ -s "$SALMON_SENTINEL" ]; then
     ok "Salmon index exists: ${SALMON_INDEX_DIR}"

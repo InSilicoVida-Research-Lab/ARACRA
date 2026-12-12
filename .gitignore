@@ -66,3 +66,8 @@ tests/.out/
 tests/fixtures/counts_matrix.csv
 tests/fixtures/metadata.csv
 tests/fixtures/ground_truth.csv
+
+# Local backup copies (made before edits; never part of the pipeline)
+*.bak_*
+*.bak2_*
+backup_*/
