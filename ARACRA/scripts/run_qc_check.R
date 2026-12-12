@@ -16,11 +16,25 @@
 suppressPackageStartupMessages(library(optparse))
 
 option_list <- list(
+  make_option("--match_control_batches", type = "logical", default = TRUE,
+              help = "Keep only control wells sharing a Batch with the treated wells (default TRUE)"),
   make_option("--counts",      type = "character", help = "Count matrix file"),
   make_option("--metadata",    type = "character", help = "Metadata file (CSV/XLSX)"),
   make_option("--treatment",   type = "character", help = "Treatment name"),
   make_option("--control",     type = "character", help = "Control name"),
   make_option("--outdir",      type = "character", default = "."),
+  make_option("--ref_counts",        type = "character", default = "",
+              help = "Full-study count matrix used to compute QC fences (optional)"),
+  make_option("--ref_metadata",      type = "character", default = "",
+              help = "Full-study metadata used to compute QC fences (optional)"),
+  make_option("--gini_cutoff",       type = "double",    default = 0.95,
+              help = "Fail samples with Gini coefficient above this (0.95 TempO-Seq, 0.99 RNA-seq)"),
+  make_option("--qc_library_flags",  type = "logical",   default = TRUE,
+              help = "Flag Ncov5/Nsig80/Gini here (FALSE when EPA library QC owns them)"),
+  make_option("--qc_iqr_k",          type = "double",    default = 3,
+              help = "IQR multiplier for Ncov5, Nsig80 and replicate-correlation lower fences"),
+  make_option("--group_tree_height", type = "double",    default = 0,
+              help = "R-ODAF within-dose Spearman dendrogram cut height (e.g. 0.2); 0 = off"),
   make_option("--read_thresh", type = "integer",   default = 1000000L),
   make_option("--mode",        type = "character", default = "deseq2",
               help = "deseq2 or dromics — affects grouping column")
@@ -63,6 +77,7 @@ if (opt$mode == "dromics") {
       condition = if_else(Type == "control", "Control", "Treated")
     )
 }
+if (isTRUE(opt$match_control_batches)) meta_sub <- match_controls_to_batches(meta_sub)
 
 # ── Step 1: align & filter on RAW counts (no exclusions at QC stage) ──────────
 aligned  <- align_samples(counts_mat, meta_sub, exclude_samples_str = NULL)
@@ -97,7 +112,13 @@ if (has_batch) {
 # ── Step 3: PCA outlier detection — writes pca_outlier_flag.json ──────────────
 pca_result <- detect_pca_outliers(
   counts_for_pca, filtered$meta, opt$outdir,
-  group_col = "condition"
+  group_col = if (opt$mode == "dromics") "condition" else "group",
+  raw_counts = aligned$counts[, colnames(filtered$counts)],
+  iqr_k = opt$qc_iqr_k,
+  gini_cutoff = opt$gini_cutoff,
+  library_flags = opt$qc_library_flags,
+  group_tree_height = opt$group_tree_height,
+  reference = build_qc_reference(opt$ref_counts, opt$ref_metadata, opt$read_thresh)
 )
 
 # ── Summary JSON ───────────────────────────────────────────────────────────────
@@ -113,7 +134,7 @@ summary_out <- list(
   all_samples        = colnames(filtered$counts) # raw sample list for exclusion UI
 )
 write_json(summary_out, file.path(opt$outdir, "qc_summary.json"),
-           pretty = TRUE, auto_unbox = TRUE)
+           pretty = TRUE, auto_unbox = TRUE, digits = NA)
 
 cat("\n=== QC Check Complete ===\n")
 cat("Samples:", ncol(filtered$counts), "| Genes:", nrow(filtered$counts), "\n")

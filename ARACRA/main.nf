@@ -25,6 +25,14 @@ params.dr_bmd_z         = 1.0
 params.dr_bmd_x         = 10.0
 params.dr_niter         = 1000
 params.exclude_samples  = ""
+// ── Sample QC (technical metrics + replicate concordance) ──
+params.gini_cutoff       = 0.95   // 0.95 TempO-Seq, 0.99 RNA-seq
+params.min_unique_pct    = 50     // Layer 1: flag samples below this % uniquely mapped (R-ODAF)
+params.qc_library_flags  = true   // false = EPA library QC (app) owns Ncov5/Nsig80/Gini
+params.qc_iqr_k          = 3      // IQR multiplier for Ncov5 / Nsig80 / replicate-r fences
+params.group_tree_height = 0      // R-ODAF within-dose dendrogram cut (e.g. 0.2); 0 = off
+params.qc_ref_counts     = ""     // full-study counts for study-wide fences
+params.qc_ref_metadata   = ""     // full-study metadata for study-wide fences
 params.cleanup_work     = false
 params.run_qc_only      = false
 
@@ -306,7 +314,9 @@ process QC_OUTLIER_CHECK {
     python3 ${projectDir}/scripts/qc_outlier_check.py \
         --star_dir . \
         --outdir   . \
-        --aligner  ${aligner_type}
+        --aligner  ${aligner_type} \
+        --min_unique_pct ${params.min_unique_pct} \
+        --iqr_k    ${params.qc_iqr_k}
     """
 }
 
@@ -334,6 +344,12 @@ process QC_EXPRESSION_CHECK {
         --control   "${params.control}" \
         --outdir    . \
         --read_thresh ${params.read_threshold} \
+        --gini_cutoff ${params.gini_cutoff} \
+        --qc_iqr_k ${params.qc_iqr_k} \
+        --qc_library_flags ${params.qc_library_flags} \
+        --group_tree_height ${params.group_tree_height} \
+        --ref_counts "${params.qc_ref_counts}" \
+        --ref_metadata "${params.qc_ref_metadata}" \
         --mode      "deseq2"
     """
 }
@@ -792,6 +808,12 @@ process DESEQ2_ANALYSIS {
         --fdr_relaxed ${params.fdr_relaxed} \
         --log2fc      ${params.log2fc_threshold} \
         --read_thresh ${params.read_threshold} \
+        --gini_cutoff ${params.gini_cutoff} \
+        --qc_iqr_k ${params.qc_iqr_k} \
+        --qc_library_flags ${params.qc_library_flags} \
+        --group_tree_height ${params.group_tree_height} \
+        --ref_counts "${params.qc_ref_counts}" \
+        --ref_metadata "${params.qc_ref_metadata}" \
         --exclude_samples "${params.exclude_samples}"
     """
 }
@@ -865,6 +887,12 @@ process DROMICS_ANALYSIS {
         --bmd_extrap_filter ${(params.bmd_extrap_filter == true || params.bmd_extrap_filter == "true") ? 'TRUE' : 'FALSE'} \
         --fold_change_min ${params.fold_change_min} \
         --read_thresh ${params.read_threshold} \
+        --gini_cutoff ${params.gini_cutoff} \
+        --qc_iqr_k ${params.qc_iqr_k} \
+        --qc_library_flags ${params.qc_library_flags} \
+        --group_tree_height ${params.group_tree_height} \
+        --ref_counts "${params.qc_ref_counts}" \
+        --ref_metadata "${params.qc_ref_metadata}" \
         --pathway_min_coverage ${params.pathway_min_coverage}
     """
 }

@@ -13,6 +13,8 @@
 suppressPackageStartupMessages(library(optparse))
 
 option_list <- list(
+  make_option("--match_control_batches", type = "logical", default = TRUE,
+              help = "Keep only control wells sharing a Batch with the treated wells (default TRUE)"),
   make_option("--counts",          type = "character", help = "Count matrix file"),
   make_option("--metadata",        type = "character", help = "Metadata file (CSV/XLSX)"),
   make_option("--treatment",       type = "character", help = "Treatment name"),
@@ -21,6 +23,18 @@ option_list <- list(
   make_option("--fdr_strict",      type = "double",    default = 0.01),
   make_option("--fdr_relaxed",     type = "double",    default = 0.05),
   make_option("--log2fc",          type = "double",    default = 1.0),
+  make_option("--ref_counts",        type = "character", default = "",
+              help = "Full-study count matrix used to compute QC fences (optional)"),
+  make_option("--ref_metadata",      type = "character", default = "",
+              help = "Full-study metadata used to compute QC fences (optional)"),
+  make_option("--gini_cutoff",       type = "double",    default = 0.95,
+              help = "Fail samples with Gini coefficient above this (0.95 TempO-Seq, 0.99 RNA-seq)"),
+  make_option("--qc_library_flags",  type = "logical",   default = TRUE,
+              help = "Flag Ncov5/Nsig80/Gini here (FALSE when EPA library QC owns them)"),
+  make_option("--qc_iqr_k",          type = "double",    default = 3,
+              help = "IQR multiplier for Ncov5, Nsig80 and replicate-correlation lower fences"),
+  make_option("--group_tree_height", type = "double",    default = 0,
+              help = "R-ODAF within-dose Spearman dendrogram cut height (e.g. 0.2); 0 = off"),
   make_option("--read_thresh",     type = "integer",   default = 1000000L),
   make_option("--exclude_samples", type = "character", default = NULL)
 )
@@ -57,6 +71,7 @@ meta_sub <- metadata_full %>%
                         paste0("Treated_", gsub("\\.", "p", as.character(Dose)), "uM")),
     condition = if_else(Type == "control", "Control", "Treated")
   )
+if (isTRUE(opt$match_control_batches)) meta_sub <- match_controls_to_batches(meta_sub)
 
 # ── Step 1: align & filter on RAW counts ──────────────────────────────────────
 aligned  <- align_samples(counts_mat, meta_sub, opt$exclude_samples)
@@ -76,13 +91,25 @@ if (has_batch) {
   batch_corrected_pca <- bc$corrected
   # PCA outlier detection on batch-corrected data (visualisation clarity only)
   pca_result <- detect_pca_outliers(bc$counts, filtered$meta, opt$outdir,
-                                     group_col = "condition")
+                                     group_col = "group",
+                                     raw_counts = aligned$counts[, colnames(filtered$counts)],
+                                     iqr_k = opt$qc_iqr_k,
+                                     gini_cutoff = opt$gini_cutoff,
+                                     library_flags = opt$qc_library_flags,
+                                     group_tree_height = opt$group_tree_height,
+                                     reference = build_qc_reference(opt$ref_counts, opt$ref_metadata, opt$read_thresh))
   cat("Note: PCA used batch-corrected counts for visualisation only.\n")
   cat("DESeq2 will receive RAW counts with Batch as a design covariate.\n\n")
 } else {
   # No batch — PCA on raw counts directly
   pca_result <- detect_pca_outliers(filtered$counts, filtered$meta, opt$outdir,
-                                     group_col = "condition")
+                                     group_col = "group",
+                                     raw_counts = aligned$counts[, colnames(filtered$counts)],
+                                     iqr_k = opt$qc_iqr_k,
+                                     gini_cutoff = opt$gini_cutoff,
+                                     library_flags = opt$qc_library_flags,
+                                     group_tree_height = opt$group_tree_height,
+                                     reference = build_qc_reference(opt$ref_counts, opt$ref_metadata, opt$read_thresh))
 }
 
 # ── Step 3: RAW counts → DESeq2 ───────────────────────────────────────────────
@@ -206,7 +233,12 @@ if (length(unique_doses) > 1) {
     r$ensembl_id  <- rownames(r)
     r$gene_symbol <- all_gene_symbols[r$ensembl_id]
     r             <- r[!is.na(r$padj), ]
-    clean_name    <- gsub("group_|_vs_Control", "", comp)
+    # resultsNames() passes levels through make.names(), which turns the "-"
+    # of a dose like 5.12e-06 into "." (Treated_5p12e.06uM). Map back to the
+    # original group level so file names keep the exponent sign.
+    lv            <- levels(final_meta$group)
+    raw_name      <- gsub("^group_|_vs_Control$", "", comp)
+    clean_name    <- if (raw_name %in% make.names(lv)) lv[match(raw_name, make.names(lv))] else raw_name
     write.csv(r, file.path(opt$outdir, paste0("Dose_DEG_", clean_name, ".csv")),
               row.names = FALSE)
   }
@@ -228,6 +260,6 @@ write_json(list(
   batch_corrected_pca    = batch_corrected_pca,
   pca_outliers_flagged   = length(pca_result$outliers),
   doses_analyzed         = length(unique_doses)
-), file.path(opt$outdir, "analysis_summary.json"), pretty = TRUE, auto_unbox = TRUE)
+), file.path(opt$outdir, "analysis_summary.json"), pretty = TRUE, auto_unbox = TRUE, digits = NA)
 
 cat("\n=== DESeq2 Complete ===\n")
