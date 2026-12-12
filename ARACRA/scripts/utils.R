@@ -167,6 +167,37 @@ resolve_gene_symbols <- function(gene_ids, count_matrix = NULL) {
   symbols
 }
 
+# ── Resolve ENSEMBL IDs from gene symbols (reverse of resolve_gene_symbols) ──
+# Needed when the count matrix is already keyed by gene symbol rather than
+# ENSEMBL ID (e.g. TempO-Seq / other targeted panels, where probe IDs are
+# "SYMBOL_probeNum"). Pathway-mapping code downstream (GO/KEGG/MSigDB, all
+# keyed by ENSEMBL) needs real ENSEMBL IDs to intersect against -- without
+# this, every gene silently fails to map to any pathway (0 mappings), even
+# though the genes themselves are perfectly valid, well-annotated symbols.
+resolve_ensembl_ids <- function(gene_ids) {
+  is_ensg <- grepl("^ENSG", gene_ids)
+  ensembl <- rep(NA_character_, length(gene_ids))
+  names(ensembl) <- gene_ids
+  ensembl[is_ensg] <- gene_ids[is_ensg]
+
+  need_lookup <- !is_ensg
+  if (any(need_lookup)) {
+    symbols <- gene_ids[need_lookup]
+    db_ensembl <- tryCatch(
+      mapIds(org.Hs.eg.db, keys = symbols, column = "ENSEMBL",
+             keytype = "SYMBOL", multiVals = "first"),
+      error = function(e) {
+        cat("Symbol->ENSEMBL lookup failed:", e$message, "\n")
+        setNames(rep(NA_character_, length(symbols)), symbols)
+      }
+    )
+    matched <- !is.na(db_ensembl)
+    ensembl[need_lookup][matched] <- db_ensembl[matched]
+    cat("ENSEMBL IDs resolved from gene symbols:", sum(matched), "/", length(symbols), "\n")
+  }
+  ensembl
+}
+
 # ── Align samples between counts and metadata ─────────────────────────────────
 align_samples <- function(counts_mat, meta_sub, exclude_samples_str = NULL) {
   common <- intersect(colnames(counts_mat), rownames(meta_sub))
@@ -237,6 +268,38 @@ filter_samples_and_genes <- function(counts_sub, meta_sub, read_thresh = 1000000
   list(counts = counts_sub, meta = meta_sub)
 }
 
+# ── Batch-matched controls ────────────────────────────────────────────────────
+# A chemical is often run on only a subset of the plates/batches in a study, while the metadata
+# lists every control well. Filtering on Treatment alone therefore pulls in controls from batches
+# the chemical was never on, which inflates the control group and makes the design unbalanced.
+# This keeps only the control wells that share a Batch with the treated wells.
+match_controls_to_batches <- function(meta_sub) {
+  if (!"Batch" %in% colnames(meta_sub) || !"Type" %in% colnames(meta_sub)) {
+    cat("No Batch/Type column - keeping all control samples\n")
+    return(meta_sub)
+  }
+  is_ctrl <- meta_sub$Type == "control"
+  trt_batches <- unique(meta_sub$Batch[!is_ctrl])
+  if (!length(trt_batches)) return(meta_sub)
+
+  keep <- !is_ctrl | meta_sub$Batch %in% trt_batches
+  n_drop <- sum(!keep)
+  meta_sub <- meta_sub[keep, , drop = FALSE]
+
+  is_ctrl <- meta_sub$Type == "control"
+  ctrl_batches <- unique(meta_sub$Batch[is_ctrl])
+  cat("Batch-matched controls: treatment on", length(trt_batches), "batch(es) [",
+      paste(sort(trt_batches), collapse = ", "), "]\n")
+  cat("  controls kept:", sum(is_ctrl), "across", length(ctrl_batches),
+      "batch(es); dropped", n_drop, "control(s) from batches with no treated wells\n")
+  missing <- setdiff(trt_batches, ctrl_batches)
+  if (length(missing)) {
+    cat("  WARNING: no control wells in batch(es):", paste(sort(missing), collapse = ", "),
+        "- those treated wells rely on the shared batch model\n")
+  }
+  meta_sub
+}
+
 # ── Batch correction ──────────────────────────────────────────────────────────
 apply_batch_correction <- function(counts, metadata, group_col = "Type") {
   if (!"Batch" %in% colnames(metadata)) {
@@ -256,6 +319,19 @@ apply_batch_correction <- function(counts, metadata, group_col = "Type") {
                                group = grp, shrink = FALSE)
       # ComBat_seq can return non-integers — round them
       corrected <- round(corrected)
+      # PATCH (GSE296254 analysis): ComBat_seq can extrapolate extreme values for genes with huge
+      # between-batch variance (e.g. AFP); values beyond integer range become NA. Fall back to the
+      # raw count for those cells. Only affects PCA/QC display; DESeq2 always gets raw counts.
+      # A gene is treated as failed if any corrected value is non-finite, beyond integer range, or
+      # more than 10x that gene's largest raw count; the whole gene then keeps its raw counts.
+      row_max <- apply(counts, 1, max)
+      bad <- apply(!is.finite(corrected) | abs(corrected) > .Machine$integer.max |
+                     corrected > 10 * pmax(row_max, 1), 1, any)
+      if (any(bad)) {
+        cat("ComBat_seq extreme values in", sum(bad), "gene(s):",
+            paste(head(rownames(corrected)[bad], 20), collapse = ", "), "- keeping raw counts for them\n")
+        corrected[bad, ] <- counts[bad, ]
+      }
       storage.mode(corrected) <- "integer"
       cat("ComBat_seq batch correction applied\n")
     } else {
@@ -292,10 +368,62 @@ safe_vst <- function(dds, blind = TRUE) {
   )
 }
 
-# ── PCA outlier detection (writes JSON + plot for app) ────────────────────────
+# Format numbers for logs / plot labels in scientific notation (3 sig. digits).
+# BMDs and tPODs span ~10 orders of magnitude, so fixed-decimal rounding
+# (e.g. round(x, 4)) silently turns sub-nanomolar values into 0.
+fmt_sci <- function(x, digits = 3) {
+  ifelse(is.na(x), "NA", formatC(as.numeric(x), format = "e", digits = digits - 1))
+}
+
+# ── Study-wide QC reference (fences computed across all uploaded samples) ────
+# Fences from a single run (~25 samples, one chemical) are unstable, and one
+# strongly responding dose can dominate them. As in R-ODAF, Ncov5 / Nsig80 /
+# replicate-correlation fences are computed over the whole study instead.
+# Replicate groups are Treatment + Dose. Returns NULL if no reference given.
+build_qc_reference <- function(ref_counts_path, ref_meta_path, read_thresh = 0) {
+  if (is.null(ref_counts_path) || is.null(ref_meta_path) ||
+      !nzchar(ref_counts_path) || !nzchar(ref_meta_path) ||
+      !file.exists(ref_counts_path) || !file.exists(ref_meta_path)) {
+    return(NULL)
+  }
+  rc <- read_count_matrix(ref_counts_path)
+  rm <- load_metadata(ref_meta_path)
+  keep <- intersect(as.character(rm$Sample_Name), colnames(rc))
+  rc <- as.matrix(rc[, keep, drop = FALSE])
+  rc <- rc[, colSums(rc) >= read_thresh, drop = FALSE]
+  rm <- rm[match(colnames(rc), as.character(rm$Sample_Name)), , drop = FALSE]
+  groups <- setNames(paste(rm$Treatment, rm$Dose, sep = "|"), colnames(rc))
+  cat("QC reference: fences from", ncol(rc), "study samples in",
+      length(unique(groups)), "treatment-dose groups\n")
+  list(counts = rc, groups = groups)
+}
+
+# ── Expression + technical sample QC (writes JSON + PCA plot for app) ───────
+# Technical metrics (R-ODAF, Verheijen et al. 2022), on raw counts of all genes:
+#   Ncov5  = fraction of genes with >= 5 reads; fail below Q1 - iqr_k*IQR
+#   Nsig80 = number of genes holding 80% of reads; fail below Q1 - iqr_k*IQR
+#   Gini   = inequality of the read distribution; fail above gini_cutoff
+#            (0.95 TempO-Seq, 0.99 RNA-seq)
+# Replicate concordance (primary expression check), per dose group:
+#   rep_cor = Pearson r of a sample's log2 CPM vs the mean of its replicates;
+#   fail below Q1 - iqr_k*IQR of all rep_cor values in the run.
+# Optional R-ODAF group dendrogram (group_tree_height > 0): 1 - Spearman on
+#   log2 CPM, average linkage, cut at group_tree_height; samples outside the
+#   largest cluster fail.
+# The expression checks flag at most one sample per dose group (>= 3 samples).
+# If two or more replicates of one dose fall below the limit, the dose is
+# reported as a noisy group and none of its samples are flagged. Samples are
+# never flagged for being far from OTHER doses: in a dose-response design the
+# strongest responders are expected to separate on a global PCA.
 detect_pca_outliers <- function(counts, meta, outdir,
                                  group_col = "condition",
-                                 sd_threshold = 2.0) {
+                                 raw_counts = counts,
+                                 iqr_k = 3,
+                                 gini_cutoff = 0.95,
+                                 group_tree_height = 0,
+                                 reference = NULL,
+                                 min_mean_count = 20,
+                                 library_flags = TRUE) {
   suppressPackageStartupMessages({ library(ggplot2); library(ggrepel) })
 
   dds_qc <- DESeqDataSetFromMatrix(countData = counts, colData = meta, design = ~1)
@@ -304,19 +432,129 @@ detect_pca_outliers <- function(counts, meta, outdir,
   pca_data <- as.data.frame(pca_q$x[, 1:min(2, ncol(pca_q$x))])
   pct_var <- round(100 * pca_q$sdev^2 / sum(pca_q$sdev^2))
 
-  pca_outliers <- c()
-  if (group_col %in% colnames(meta)) {
-    for (grp in unique(meta[[group_col]])) {
-      samps <- rownames(meta[meta[[group_col]] == grp, , drop = FALSE])
-      if (length(samps) < 3) next
-      gdat <- pca_data[samps, , drop = FALSE]
-      dists <- sqrt(rowSums(sweep(gdat, 2, colMeans(gdat), "-")^2))
-      thr <- mean(dists) + sd_threshold * sd(dists)
-      pca_outliers <- c(pca_outliers, names(dists[dists > thr]))
+  samples <- colnames(counts)
+  raw_counts <- as.matrix(raw_counts[, samples, drop = FALSE])
+  lower_fence <- function(x) {
+    q <- quantile(x, c(0.25, 0.75), na.rm = TRUE, names = FALSE)
+    q[1] - iqr_k * (q[2] - q[1])
+  }
+  reasons <- setNames(vector("list", length(samples)), samples)
+  add_reason <- function(s, why) reasons[[s]] <<- c(reasons[[s]], why)
+
+  # ── Technical metrics ──────────────────────────────────────────────────────
+  gini <- function(x) {
+    x <- sort(as.numeric(x)); n <- length(x)
+    sum((2 * seq_len(n) - n - 1) * x) / (n * sum(x))
+  }
+  nsig80 <- function(x) {
+    x <- sort(x[x > 0], decreasing = TRUE)
+    min(which(cumsum(as.numeric(x)) / sum(as.numeric(x)) > 0.8))
+  }
+  ncov5_v  <- colMeans(raw_counts >= 5)
+  nsig80_v <- apply(raw_counts, 2, nsig80)
+  gini_v   <- apply(raw_counts, 2, gini)
+  if (!is.null(reference)) {
+    ncov5_fence  <- lower_fence(colMeans(reference$counts >= 5))
+    nsig80_fence <- lower_fence(apply(reference$counts, 2, nsig80))
+  } else {
+    ncov5_fence  <- lower_fence(ncov5_v)
+    nsig80_fence <- lower_fence(nsig80_v)
+  }
+  # When the app's EPA library QC is on, it owns these three metrics; they are still
+  # computed and reported here, but no longer flag samples, so each metric has one source.
+  if (isTRUE(library_flags)) {
+    for (s in samples) {
+      if (ncov5_v[s]  < ncov5_fence)  add_reason(s, "Ncov5")
+      if (nsig80_v[s] < nsig80_fence) add_reason(s, "Nsig80")
+      if (gini_v[s]   > gini_cutoff)  add_reason(s, "Gini")
     }
   }
 
-  # Build per-sample report
+  # ── Replicate concordance (primary) ────────────────────────────────────────
+  expr_genes <- rowMeans(counts) >= min_mean_count
+  if (sum(expr_genes) < 50) expr_genes <- rep(TRUE, nrow(counts))
+  logcpm <- log2(edgeR::cpm(counts[expr_genes, , drop = FALSE]) + 1)
+
+  groups <- list()
+  if (group_col %in% colnames(meta)) {
+    for (grp in unique(as.character(meta[[group_col]]))) {
+      groups[[grp]] <- intersect(rownames(meta)[as.character(meta[[group_col]]) == grp],
+                                 samples)
+    }
+  }
+
+  rep_cor <- setNames(rep(NA_real_, length(samples)), samples)
+  for (samps in groups) {
+    if (length(samps) < 2) next
+    for (s in samps) {
+      rep_cor[s] <- cor(logcpm[, s],
+                        rowMeans(logcpm[, setdiff(samps, s), drop = FALSE]))
+    }
+  }
+  rep_cor_fence <- lower_fence(rep_cor)
+
+  if (!is.null(reference)) {
+    rc <- reference$counts
+    rg <- reference$groups
+    ref_genes <- rowMeans(rc) >= min_mean_count
+    if (sum(ref_genes) < 50) ref_genes <- rep(TRUE, nrow(rc))
+    ref_logcpm <- log2(edgeR::cpm(rc[ref_genes, , drop = FALSE]) + 1)
+    ref_cor <- setNames(rep(NA_real_, ncol(rc)), colnames(rc))
+    for (g in unique(rg)) {
+      gs <- names(rg)[rg == g]
+      if (length(gs) < 2) next
+      for (x in gs) {
+        ref_cor[x] <- cor(ref_logcpm[, x],
+                          rowMeans(ref_logcpm[, setdiff(gs, x), drop = FALSE]))
+      }
+    }
+    rep_cor_fence <- lower_fence(ref_cor)
+    # Use the study-wide values for run samples so they match the fence
+    shared <- intersect(samples, names(ref_cor)[!is.na(ref_cor)])
+    rep_cor[shared] <- ref_cor[shared]
+  }
+
+  noisy_groups <- list()
+  flag_one_per_group <- function(grp, below, why) {
+    if (length(below) == 1) {
+      add_reason(below, why)
+    } else if (length(below) > 1) {
+      noisy_groups[[length(noisy_groups) + 1]] <<- list(
+        group = grp, check = why, samples = as.list(below))
+    }
+  }
+  for (grp in names(groups)) {
+    samps <- groups[[grp]]
+    if (length(samps) < 3) next
+    below <- samps[!is.na(rep_cor[samps]) & rep_cor[samps] < rep_cor_fence]
+    flag_one_per_group(grp, below, "replicate_correlation")
+  }
+
+  # ── Optional R-ODAF group dendrogram ───────────────────────────────────────
+  use_tree <- !is.null(group_tree_height) && !is.na(group_tree_height) &&
+              group_tree_height > 0
+  if (use_tree) {
+    lib <- colSums(raw_counts)
+    rodaf_cpm <- log2(1e6 * sweep(raw_counts + 0.5, 2, lib + 1, "/"))
+    for (grp in names(groups)) {
+      samps <- groups[[grp]]
+      if (length(samps) < 3) next
+      hc <- hclust(as.dist(1 - cor(rodaf_cpm[, samps], method = "spearman")),
+                   method = "average")
+      cl <- cutree(hc, h = group_tree_height)
+      sizes <- table(cl)
+      if (max(sizes) < 2) {
+        flag_one_per_group(grp, samps, "group_dendrogram")
+        next
+      }
+      main <- as.integer(names(sizes)[which.max(sizes)])
+      flag_one_per_group(grp, samps[cl != main], "group_dendrogram")
+    }
+  }
+
+  pca_outliers <- samples[lengths(reasons) > 0]
+
+  r4 <- function(x) round(unname(x), 4)
   pca_report <- lapply(rownames(pca_data), function(s) {
     grp_val <- if (group_col %in% colnames(meta)) meta[s, group_col] else ""
     list(
@@ -324,19 +562,36 @@ detect_pca_outliers <- function(counts, meta, outdir,
       pc1       = round(pca_data[s, 1], 3),
       pc2       = round(if (ncol(pca_data) >= 2) pca_data[s, 2] else 0, 3),
       condition = as.character(grp_val),
+      rep_cor   = r4(rep_cor[s]),
+      ncov5     = r4(ncov5_v[s]),
+      nsig80    = unname(nsig80_v[s]),
+      gini      = r4(gini_v[s]),
+      reasons   = as.list(reasons[[s]]),
       flagged   = s %in% pca_outliers
     )
   })
 
   result <- list(
     layer   = "expression",
+    method  = "technical_metrics+replicate_correlation",
+    thresholds = list(
+      fence_basis       = if (is.null(reference)) "run" else "study",
+      fence_n_samples   = if (is.null(reference)) length(samples) else ncol(reference$counts),
+      iqr_k             = iqr_k,
+      ncov5_fence       = round(ncov5_fence, 4),
+      nsig80_fence      = round(nsig80_fence, 1),
+      gini_cutoff       = gini_cutoff,
+      rep_cor_fence     = round(rep_cor_fence, 4),
+      group_tree_height = if (use_tree) group_tree_height else 0
+    ),
     status  = if (length(pca_outliers) > 0) "outliers_found" else "all_pass",
     flagged = as.list(pca_outliers),
+    noisy_groups = noisy_groups,
     samples = pca_report
   )
 
   write_json(result, file.path(outdir, "pca_outlier_flag.json"), pretty = TRUE,
-             auto_unbox = TRUE)
+             auto_unbox = TRUE, na = "null", digits = NA)
 
   # ── Generate PCA scatter plot for the QC review UI ──────────────────────────
   plot_df <- pca_data
@@ -357,7 +612,7 @@ detect_pca_outliers <- function(counts, meta, outdir,
     labs(
       title    = "PCA \u2014 Expression QC (Layer 2)",
       subtitle = paste0(
-        length(pca_outliers), " outlier(s) flagged | ",
+        length(pca_outliers), " sample(s) flagged by QC | ",
         nrow(pca_data), " samples | ",
         if (has_batch_col) "batch-corrected for visualisation" else "no batch correction"
       ),
@@ -388,7 +643,16 @@ detect_pca_outliers <- function(counts, meta, outdir,
     cat("Warning: Could not save PCA QC plot:", e$message, "\n")
   })
 
-  cat("PCA outlier check: flagged", length(pca_outliers), "sample(s)\n")
+  cat("Sample QC: Ncov5 fence", round(ncov5_fence, 3), "| Nsig80 fence",
+      round(nsig80_fence, 1), "| Gini >", gini_cutoff, "| replicate r fence",
+      round(rep_cor_fence, 4),
+      if (use_tree) paste("| group dendrogram h =", group_tree_height) else "",
+      "\n  flagged", length(pca_outliers), "sample(s)\n")
+  for (s in pca_outliers) cat("   ", s, ":", paste(reasons[[s]], collapse = ", "), "\n")
+  for (ng in noisy_groups) {
+    cat("  Noisy group (not flagged):", ng$group, "-",
+        paste(unlist(ng$samples), collapse = ", "), "(", ng$check, ")\n")
+  }
   if (length(pca_outliers) > 0) {
     cat("  Flagged:", paste(pca_outliers, collapse = ", "), "\n")
   }

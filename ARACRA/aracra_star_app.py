@@ -25,6 +25,7 @@ MAIN_NF      = PIPELINE_DIR / "main.nf"
 ENV_FILE     = PIPELINE_DIR / ".env"
 STATE_FILE   = PIPELINE_DIR / ".pipeline_state.json"
 PID_FILE     = PIPELINE_DIR / ".pipeline.pid"
+PARAMS_FILE  = PIPELINE_DIR / ".gui_params.json"
 
 
 def _load_env() -> dict:
@@ -42,6 +43,47 @@ def _load_env() -> dict:
 ENV = _load_env()
 
 
+# ── Analysis-parameter persistence ───────────────────────────────────────────
+# st.session_state lives only in the server process's memory: a Streamlit
+# hot-reload (file-watcher restart), a server restart, or opening the app in
+# a fresh browser tab all wipe it back to hardcoded defaults with no warning.
+# A user who tunes e.g. "Min reads / sample" for TempO-Seq data, runs Step 1,
+# then has any of those happen before the actual pipeline launch, silently
+# gets their tuned value replaced by the 1,000,000-read RNA-seq default.
+# Persisting the tunable parameters to disk (and reloading them into the
+# session defaults below) makes them survive all three of those cases.
+PERSISTED_PARAM_KEYS = [
+    "fdr_strict", "fdr_relaxed", "log2fc", "read_thresh", "cpm_thresh", "min_prop",
+    "dr_fdr", "dr_criterion", "perform_bmd", "bmd_bootstrap", "dr_select_method",
+    "dr_transfo", "dr_bmd_z", "dr_bmd_x", "dr_niter", "bmdu_bmdl_ratio",
+    "bmd_max_dose_filter", "bmd_extrap_factor", "bmd_extrap_filter",
+    "pathway_min_coverage", "fold_change_min", "use_msigdb",
+    "enrich_go_bp", "enrich_go_mf", "enrich_go_cc", "enrich_kegg", "enrich_reactome",
+    "enrich_msigdb_h", "enrich_msigdb_c2", "enrich_padj", "enrich_qvalue",
+    "qc_iqr_k", "rodaf_dendro", "group_tree_height",
+    "epa_qc_enabled", "epa_fence_exclude", "epa_min_mapd_frac", "epa_min_mapd_n",
+    "epa_nsig80_auto", "epa_min_nsig80", "epa_ncov5_auto", "epa_min_ncov5",
+    "epa_gini_auto", "epa_max_gini", "rna_min_unique_pct",
+]
+
+
+def _load_persisted_params() -> dict:
+    if not PARAMS_FILE.exists():
+        return {}
+    try:
+        return json.loads(PARAMS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def _save_persisted_params():
+    try:
+        current = {k: st.session_state[k] for k in PERSISTED_PARAM_KEYS if k in st.session_state}
+        PARAMS_FILE.write_text(json.dumps(current, indent=2))
+    except Exception:
+        pass  # persistence is a convenience, never worth failing the run over
+
+
 def _env(key: str, fallback: str = "") -> str:
     return ENV.get(key, fallback)
 
@@ -53,10 +95,10 @@ ENV_BIN          = _env("ENV_BIN") or (str(Path(ENV_PATH) / "bin") if ENV_PATH e
 DEFAULT_WORK     = _env("WORK_DIR",  str(Path.home() / "aracra_star_work/work"))
 DEFAULT_OUT      = _env("OUT_DIR",   str(Path.home() / "aracra_star_work/results"))
 LOG_FILE         = Path(_env("LOG_FILE", str(Path.home() / "aracra_star_work/pipeline.log")))
-STAR_INDEX       = _env("STAR_INDEX",       str(Path.home() / "databases/hg38_reference/star_index_hg38"))
-HISAT2_INDEX     = _env("HISAT2_INDEX",     str(Path.home() / "databases/hg38_reference/hisat2_index_hg38/genome_tran"))
-SALMON_INDEX     = _env("SALMON_INDEX",     str(Path.home() / "databases/hg38_reference/salmon_index_hg38"))
-GTF_PATH         = _env("GTF_PATH",         str(Path.home() / "databases/hg38_reference/gencode.v44.primary_assembly.annotation.gtf"))
+STAR_INDEX       = _env("STAR_INDEX",       str(Path.home() / "databases/hg38_reference_v50/star_index"))
+HISAT2_INDEX     = _env("HISAT2_INDEX",     str(Path.home() / "databases/hg38_reference_v50/hisat2_index/genome"))
+SALMON_INDEX     = _env("SALMON_INDEX",     str(Path.home() / "databases/hg38_reference_v50/salmon_index"))
+GTF_PATH         = _env("GTF_PATH",         str(Path.home() / "databases/hg38_reference_v50/gencode.v50.primary_assembly.annotation.gtf"))
 BED_PATH         = _env("BED_PATH",         str(Path.home() / "databases/annotations/hg38_RefSeq.bed"))
 HK_BED_PATH      = _env("HK_BED_PATH",     str(Path.home() / "databases/annotations/hg38_housekeeping.bed"))
 REFFLAT_PATH     = _env("REFFLAT_PATH",     str(Path.home() / "databases/annotations/hg38_refFlat.txt"))
@@ -459,6 +501,24 @@ def get_sysinfo() -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+_RUN_RESULT_ITEMS = ("qc_results", "deg_results", "dromics_results",
+                     "subset_counts.csv", "subset_metadata.csv")
+
+
+def _existing_run_results(run_dir: Path) -> list[Path]:
+    """Result folders/files already present in a run folder."""
+    return [run_dir / n for n in _RUN_RESULT_ITEMS if (run_dir / n).exists()]
+
+
+def _clear_run_results(run_dir: Path) -> None:
+    """Remove a run's previous results so a re-run can't mix old and new files."""
+    for item in _existing_run_results(run_dir):
+        if item.is_dir():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+
+
 def _make_run_name(treatment: str, control: str) -> str:
     def _short(s):
         s = re.sub(r"[^A-Za-z0-9]+", "_", s.strip())[:20].strip("_")
@@ -488,8 +548,8 @@ def _guess_column(df_columns: list, standard: str) -> str:
     for col in df_columns:
         if col == standard:
             return col
-    # Case-insensitive match
-    lower_map = {c.lower().strip(): c for c in df_columns}
+    # Case/punctuation-insensitive match ("Sample ID", "sample-id" -> "sample_id")
+    lower_map = {re.sub(r"[^a-z0-9µ]+", "_", str(c).lower()).strip("_"): c for c in df_columns}
     for alias in candidates.get(standard, []):
         if alias in lower_map:
             return lower_map[alias]
@@ -521,6 +581,49 @@ def _show_column_mapper(df: pd.DataFrame, key_prefix: str = "colmap") -> dict:
     return col_map
 
 
+def _read_metadata_upload(uploaded) -> pd.DataFrame:
+    """Read an uploaded metadata CSV/TSV/XLSX; sniffs the delimiter, drops BOM/blank rows."""
+    if uploaded.name.lower().endswith((".xlsx", ".xls")):
+        df = pd.read_excel(uploaded)
+    else:
+        uploaded.seek(0)
+        df = pd.read_csv(uploaded, sep=None, engine="python", encoding="utf-8-sig")
+    df.columns = [str(c).strip() for c in df.columns]
+    df = df.dropna(how="all")
+    return df.loc[:, [c for c in df.columns if not c.startswith("Unnamed:")]
+                  or list(df.columns)]
+
+
+def _metadata_sample_ids(df: pd.DataFrame) -> tuple[str, list[str]]:
+    """Sample IDs exactly as main.nf PARSE_METADATA picks them: the first column whose
+    name contains 'sample' or 'srr', else the first column."""
+    cols = [str(c).strip() for c in df.columns]
+    col = next((c for c in cols if "sample" in c.lower() or "srr" in c.lower()), cols[0])
+    ids = df[df.columns[cols.index(col)]].dropna().astype(str).str.strip()
+    return col, [i for i in ids if i]
+
+
+def _find_local_fastqs(fq_dir: str, sid: str, layout: str, trimmed: bool) -> list[Path] | None:
+    """Mirror of localFastqs() in main.nf — keep the two in sync."""
+    exts = (".fastq.gz", ".fq.gz")
+    pre = ("_trimmed", "") if trimmed else ("",)
+
+    def pick(tags):
+        for p in pre:
+            for t in tags:
+                for e in exts:
+                    f = Path(fq_dir) / f"{sid}{p}{t}{e}"
+                    if f.exists():
+                        return f
+        return None
+
+    if layout == "PE":
+        r1, r2 = pick(("_1", "_R1", "_R1_001")), pick(("_2", "_R2", "_R2_001"))
+        return [r1, r2] if r1 and r2 else None
+    r = pick(("", "_1", "_R1", "_R1_001"))
+    return [r] if r else None
+
+
 def _apply_column_mapping(df: pd.DataFrame, col_map: dict) -> pd.DataFrame:
     """Rename user columns to standard names. Returns a new DataFrame."""
     df_out = df.copy()
@@ -537,6 +640,209 @@ def _apply_column_mapping(df: pd.DataFrame, col_map: dict) -> pd.DataFrame:
             lambda x: "control" if "control" in str(x).lower() else "treatment"
         )
     return df_out
+
+
+def _qc_reference_files(outdir: str) -> tuple[str, str]:
+    """Full-study counts + metadata used for study-wide sample-QC fences.
+
+    The metadata is written from the in-app (column-mapped) table so the R
+    side sees Sample_Name / Treatment / Dose. Returns ("", "") if unavailable.
+    """
+    counts = st.session_state.get("count_matrix_path") or ""
+    meta_df = st.session_state.get("meta_df")
+    if not counts or meta_df is None or not Path(counts).exists():
+        return "", ""
+    ref_meta = Path(outdir) / "qc_reference_metadata.csv"
+    # Treatments left out of fence fitting (e.g. a viability control) are dropped from
+    # the reference, so every data-derived fence in the app is fitted the same way
+    excl = st.session_state.get("epa_fence_exclude") or []
+    if is_temposeq and excl and "Treatment" in meta_df.columns:
+        meta_df = meta_df[~meta_df["Treatment"].astype(str).isin(excl)]
+    try:
+        ref_meta.parent.mkdir(parents=True, exist_ok=True)
+        meta_df.to_csv(ref_meta, index=False)
+    except OSError:
+        return "", ""
+    return str(counts), str(ref_meta)
+
+
+def _tempo_library_qc_on() -> bool:
+    """TempO-Seq library QC is active: TempO-Seq data, exclusion on, and a successful run.
+
+    Until library QC has produced a result, the R-side filters stay on, so a sample is
+    never left without a read filter.
+    """
+    caches = st.session_state.get("_epa_qc_caches") or {}
+    entry = caches.get("analysis") or caches.get("full") or {}
+    res = entry.get("result")
+    return bool(is_temposeq and st.session_state.epa_qc_enabled
+                and res and "error" not in res)
+
+
+def _effective_read_thresh() -> int:
+    """Min reads per sample for the R analysis scripts.
+
+    With TempO-Seq library QC on, its "Min mapped reads" is the only read filter, so
+    every removal is shown in the QC review; R's own filter is switched off (0).
+    """
+    return 0 if _tempo_library_qc_on() else int(st.session_state.read_thresh)
+
+
+def _qc_cli_settings() -> dict:
+    """Sample-QC settings shared by the QC check and the Nextflow params."""
+    return {
+        "gini_cutoff":       0.95 if is_temposeq else 0.99,
+        "qc_iqr_k":          float(st.session_state.qc_iqr_k),
+        "group_tree_height": (float(st.session_state.group_tree_height)
+                              if st.session_state.rodaf_dendro else 0.0),
+        # EPA library QC owns Ncov5/Nsig80/Gini when it is on, so the R expression
+        # QC stops flagging them and each metric is judged in one place only.
+        "qc_library_flags":  not _tempo_library_qc_on(),
+    }
+
+
+# ── EPA library QC (TempO-Seq) ───────────────────────────────────────────────
+# scripts/epa_qc_flag.py reproduces EPA's count-based sample QC. After Phase 1 it
+# reads the probe-level idxstats + STAR logs (all five flags); for an uploaded
+# count matrix it has no pre-alignment read total, so the mapped-fraction flag is
+# unavailable. These flags catch failed libraries, not cytotoxicity.
+
+EPA_FLAG_LABEL = {
+    "LOW_MAPD_FRAC": "low mapped fraction",
+    "LOW_READS":     "low mapped reads",
+    "LOW_NSIG80":    "low Nsig80",
+    "LOW_NCOV5":     "low Ncov5",
+    "HIGH_GINI":     "high Gini",
+}
+
+
+def _epa_qc_args() -> list[str]:
+    ss = st.session_state
+    args = ["--min_mapd_frac", str(ss.epa_min_mapd_frac),
+            "--min_mapd_n",    str(ss.epa_min_mapd_n),
+            "--iqr_factor",    str(ss.qc_iqr_k)]
+    if not ss.epa_nsig80_auto:
+        args += ["--min_nsig80", str(ss.epa_min_nsig80)]
+    if not ss.epa_ncov5_auto:
+        args += ["--min_ncov5", str(ss.epa_min_ncov5)]
+    if not ss.epa_gini_auto:
+        args += ["--max_gini", str(ss.epa_max_gini)]
+    if ss.epa_fence_exclude:
+        args += ["--fence_exclude", ",".join(ss.epa_fence_exclude)]
+    return args
+
+
+def _epa_qc_source(context: str):
+    """(mode, source, out_dir) for EPA QC, or None when it doesn't apply.
+
+    Phase-1 output is used when it belongs to the data being analysed: always in the
+    Full Pipeline tab, and in the analysis tab only after a Phase 1 transfer. An
+    uploaded count matrix is scored on its own.
+    """
+    if not is_temposeq:
+        return None
+    aligned = Path(outdir) / "temposeq_aligned"
+    has_phase1 = aligned.is_dir() and any(aligned.glob("*_Log.final.out"))
+    if has_phase1 and (context == "full" or st.session_state.get("_phase1_transferred")):
+        return "outdir", str(outdir), Path(outdir) / "qc" / "epa"
+    cm = st.session_state.get("count_matrix_path")
+    if context == "analysis" and cm and Path(cm).exists():
+        return "counts", str(cm), Path(outdir) / "qc" / "epa_counts"
+    return None
+
+
+def get_epa_qc(context: str) -> dict | None:
+    """Run EPA library QC (cached on its inputs and settings) and return the summary.
+
+    Returns None when it doesn't apply, {"error": ...} on failure, otherwise the
+    summary JSON plus a "metrics" DataFrame.
+    """
+    src = _epa_qc_source(context)
+    if src is None:
+        return None
+    mode, source, out_dir = src
+    meta_df = st.session_state.get("meta_df")
+    if meta_df is None and mode == "outdir":
+        # Batch and Treatment are needed for per-batch fences and fence exclusion
+        _p1 = Path(source) / "metadata" / "metadata.csv"
+        if _p1.exists():
+            try:
+                meta_df = pd.read_csv(_p1)
+            except Exception:
+                meta_df = None
+    args = _epa_qc_args()
+    if mode == "counts":
+        stamp = Path(source).stat().st_mtime
+    else:
+        stamp = max((f.stat().st_mtime for f in
+                     (Path(source) / "temposeq_aligned").glob("*_idxstats.tsv")), default=0)
+    meta_sig = None
+    if meta_df is not None:
+        meta_sig = (len(meta_df), tuple(meta_df.columns),
+                    int(pd.util.hash_pandas_object(meta_df, index=False).sum()))
+    sig = (mode, source, stamp, tuple(args), meta_sig)
+    caches = st.session_state.get("_epa_qc_caches") or {}
+    if (caches.get(context) or {}).get("sig") == sig:
+        st.session_state["_epa_qc_cache"] = caches[context]      # most recent, for the Parameters tab
+        return caches[context]["result"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    py = Path(ENV_BIN) / "python" if ENV_BIN else None
+    cmd = [str(py) if py and py.exists() else "python3",
+           str(PIPELINE_DIR / "scripts" / "epa_qc_flag.py"),
+           "--outdir" if mode == "outdir" else "--counts", source,
+           "--out", str(out_dir)] + args
+    if meta_df is not None and "Sample_Name" in meta_df.columns:
+        meta_csv = out_dir / "qc_epa_metadata.csv"
+        meta_df.to_csv(meta_csv, index=False)
+        cmd += ["--metadata", str(meta_csv)]
+    with st.spinner("Running TempO-Seq library QC..."):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                               env=_process_env())
+        except Exception as e:
+            result = {"error": str(e)}
+        else:
+            if r.returncode != 0:
+                result = {"error": (r.stderr or r.stdout or "no output")[-1500:]}
+            else:
+                result = json.loads((out_dir / "qc_epa_summary.json").read_text())
+                result["metrics"] = pd.read_csv(out_dir / "qc_epa_metrics.csv",
+                                                dtype={"sample": str})
+                result["out_dir"] = str(out_dir)
+    entry = {"sig": sig, "result": result, "context": context}
+    caches[context] = entry
+    st.session_state["_epa_qc_caches"] = caches
+    st.session_state["_epa_qc_cache"] = entry
+    return result
+
+
+def _epa_threshold_text(epa: dict) -> str:
+    """One line describing the thresholds actually applied."""
+    thr, fence = epa.get("thresholds", {}), epa.get("fence", {})
+
+    def show(key, metric, fmt):
+        if thr.get(key) is not None:
+            return fmt.format(thr[key])
+        vals = (fence.get("values") or {}).get(metric)
+        if isinstance(vals, dict):
+            return " / ".join(fmt.format(v) for v in vals.values() if v is not None) + " (per batch)"
+        return "?"
+
+    parts = []
+    if epa.get("mapd_frac_available"):
+        parts.append(f"mapped fraction < {thr.get('min_mapd_frac')}")
+    parts.append(f"mapped reads < {int(thr.get('min_mapd_n') or 0):,}")
+    parts.append("Nsig80 < " + show("min_nsig80", "n_sig80", "{:,.0f}"))
+    parts.append("Ncov5 < " + show("min_ncov5", "n_cov5", "{:,.0f}"))
+    parts.append("Gini > " + show("max_gini", "gini_coef", "{:.4f}"))
+    tail = ""
+    if fence.get("basis"):
+        tail = (f" · fences {fence['basis']}, k = {fence.get('k')}, fitted on "
+                f"{fence.get('n_fence_samples')} samples")
+        if fence.get("excluded_treatments"):
+            tail += f" (excluding {', '.join(fence['excluded_treatments'])})"
+    return " · ".join(parts) + tail
 
 
 def _subset_for_comparison(
@@ -595,7 +901,8 @@ def list_runs(outdir: str) -> list[dict]:
     if not runs_dir.exists():
         return []
     runs = []
-    for d in sorted(runs_dir.iterdir(), reverse=True):
+    # Newest first, so the most recent results are selected by default
+    for d in sorted(runs_dir.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True):
         if d.is_dir():
             runs.append({
                 "name":        d.name,
@@ -610,6 +917,36 @@ def list_runs(outdir: str) -> list[dict]:
 # ─────────────────────────────────────────────────────────────────────────────
 #  Outlier QC — load & display
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+_SCI_COL_RE = re.compile(
+    r"(^p$|pval|p[._ ]?value|padj|p[._]adj|adj[._ ]?p|qval|q[._ ]?value|fdr|"
+    r"bmd|tpod|dose|conc|threshold|\(\u00b5m\)|\(um\))",
+    re.IGNORECASE,
+)
+
+
+def _sci(v, digits: int = 3) -> str:
+    """Scientific notation for display: 0.0000128 -> '1.28e-05'."""
+    try:
+        f = float(_unbox(v, None))
+    except (TypeError, ValueError):
+        return "\u2014"
+    if f != f:  # NaN
+        return "\u2014"
+    return f"{f:.{digits - 1}e}"
+
+
+def _sci_df(df: pd.DataFrame):
+    """Show p-value / q-value / BMD / tPOD / dose columns in scientific notation.
+
+    Values stay numeric underneath (sorting still works); only display changes.
+    """
+    cols = [c for c in df.columns
+            if _SCI_COL_RE.search(str(c)) and pd.api.types.is_float_dtype(df[c])]
+    if not cols:
+        return df
+    return df.style.format({c: (lambda x: _sci(x)) for c in cols}, na_rep="\u2014")
 
 
 def _unbox(v, default=None):
@@ -673,7 +1010,8 @@ def load_outlier_flags(outdir: str, run_path=None) -> dict:
     return flags
 
 
-def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full", run_name: str = "") -> list[str]:
+def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full", run_name: str = "",
+                    epa: dict | None = None) -> list[str]:
     """
     Display QC tables and sample-exclusion checkboxes.
     Returns list of samples the user chose to exclude.
@@ -682,15 +1020,35 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
     """
     align = flags.get("alignment", {})
     pca   = flags.get("pca", {})
+    epa_ok = bool(epa) and "error" not in epa and "metrics" in epa
 
+    # Layer 1: fixed floor on % uniquely mapped. Evaluated here from the logged values,
+    # so editing the floor in Parameters applies without re-running Phase 1.
+    unique_floor = (float(st.session_state.epa_min_mapd_frac) * 100 if is_temposeq
+                    else float(st.session_state.rna_min_unique_pct))
     align_outliers = [
-        s["sample"] for s in align.get("samples", []) if s.get("confirmed_outlier")
+        s["sample"] for s in align.get("samples", [])
+        if s.get("pct_unique") not in (None, "") and float(s["pct_unique"]) < unique_floor
     ]
     pca_outliers = [
         s["sample"] for s in pca.get("samples", []) if s.get("flagged")
     ]
-    auto_exclude = set(align_outliers) | set(pca_outliers)
+    # EPA library QC: failed libraries, keyed by sample, restricted to this comparison
+    epa_failed = {}
+    if epa_ok:
+        _m = epa["metrics"]
+        _m = _m[_m["sample"].isin(all_samples) & (_m["qc_flag"] != "OK")]
+        epa_failed = dict(zip(_m["sample"], _m["qc_flag"]))
+    use_epa = epa_ok and st.session_state.epa_qc_enabled
+    # With library QC available, its mapped fraction replaces Layer 1's STAR-% outlier test
+    auto_exclude = set(pca_outliers) | (set(epa_failed) if use_epa else set()) | \
+        (set() if epa_ok else set(align_outliers))
     any_flagged  = bool(auto_exclude)
+    # Decisions made in the Phase 1 review travel with the data into the analysis tab
+    carried = set()
+    if key_prefix == "analysis" and st.session_state.get("_phase1_transferred"):
+        carried = set(st.session_state.get("_phase1_exclusions") or []) & set(all_samples)
+    preselect = auto_exclude | carried
 
     if any_flagged:
         st.warning(
@@ -705,27 +1063,80 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
             icon="\u2714\ufe0f",
         )
 
+    # EPA library QC table
+    if epa and "error" in epa:
+        st.error("TempO-Seq library QC could not run. Samples are not being checked for failed libraries.")
+        with st.expander("Error details"):
+            st.code(epa["error"])
+    elif epa_ok:
+        st.markdown("##### TempO-Seq library QC — failed libraries")
+        st.checkbox(
+            "Exclude failed libraries (TempO-Seq library QC)",
+            value=st.session_state.epa_qc_enabled,
+            key=f"epa_excl_{key_prefix}",
+            on_change=lambda k=f"epa_excl_{key_prefix}": st.session_state.update(
+                epa_qc_enabled=st.session_state[k]),
+            help="Pre-ticks every sample that fails TempO-Seq library QC (EPA's count-based "
+                 "sample QC). These flags catch "
+                 "broken libraries (low reads, low complexity). They do not detect cytotoxicity.",
+        )
+        _m = epa["metrics"]
+        _m = _m[_m["sample"].isin(all_samples)].copy()
+        _cols = {"sample": "Sample", "qc_flag": "Flag", "n_reads_mapd": "Mapped reads",
+                 "mapd_frac": "Mapped fraction", "n_cov5": "Ncov5", "n_sig80": "Nsig80",
+                 "gini_coef": "Gini", "top10_prop": "Top-10 share"}
+        if not epa.get("mapd_frac_available"):
+            _cols.pop("mapd_frac")
+        _m["qc_flag"] = _m["qc_flag"].map(lambda f: "✔ OK" if f == "OK"
+                                          else "✘ " + EPA_FLAG_LABEL.get(f, f))
+        _m = _m.sort_values("qc_flag", ascending=False)
+        st.dataframe(_m[list(_cols)].rename(columns=_cols).round(4),
+                     use_container_width=True, hide_index=True)
+        st.caption(
+            f"{len(epa_failed)} of {len(_m)} samples fail · " + _epa_threshold_text(epa)
+            + ". Thresholds are set in the **Parameters** tab."
+        )
+        if not epa.get("mapd_frac_available"):
+            st.caption("Mapped fraction is not available: it needs the raw sequencing files "
+                       "(Phase 1). Only an uploaded count matrix was checked.")
+        _small = (epa.get("fence") or {}).get("n_fence_samples") or 0
+        if (epa.get("fence") or {}).get("basis") and _small < 30:
+            st.warning(f"The data-derived fences rest on only {_small} samples, so they are "
+                       "imprecise. Consider fixed thresholds in the Parameters tab.")
+
     # Layer 1 table
     if align.get("samples"):
-        st.markdown("##### Layer 1 — Alignment QC (Grubbs + IQR)")
+        st.markdown("##### Layer 1 — Alignment QC (uniquely mapped reads)"
+                    + (" — for information" if epa_ok else ""))
+        _rates = [float(s["pct_unique"]) for s in align["samples"]
+                  if s.get("pct_unique") not in (None, "")]
+        _low_fence = None
+        if len(_rates) >= 4:
+            _q1, _q3 = pd.Series(_rates).quantile([0.25, 0.75])
+            _low_fence = _q1 - float(st.session_state.qc_iqr_k) * (_q3 - _q1)
         rows = []
         for s in align["samples"]:
+            _r = s.get("pct_unique", "")
+            _below = s.get("sample") in align_outliers
             rows.append({
-                "Sample":      s.get("sample", ""),
-                "% Mapped":    s.get("pct_unique", ""),
-                "Reads (M)":   s.get("total_reads_M", ""),
-                "% Multi":     s.get("pct_multi", ""),
-                "% Too Short": s.get("pct_too_short", ""),
-                "IQR":         "\u2718" if s.get("iqr_flag")    else "\u2714",
-                "Grubbs":      "\u2718" if s.get("grubbs_flag") else "\u2714",
-                "Status":      "\u26a0 OUTLIER" if s.get("confirmed_outlier") else "\u2714 OK",
+                "Sample":            s.get("sample", ""),
+                "% Uniquely mapped": _r,
+                "Reads (M)":         s.get("total_reads_M", ""),
+                "% Multi":           s.get("pct_multi", ""),
+                "% Too short":       s.get("pct_too_short", ""),
+                "Low vs study":      ("\u2193" if _low_fence is not None and _r not in (None, "")
+                                      and float(_r) < _low_fence else ""),
+                "Status":            (f"\u2718 below {unique_floor:g}%" if _below else "\u2714 OK"),
             })
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
         st.caption(
-            f"Mean mapping: {align.get('mean_mapping', '?')}% "
-            f"\u00b1 {align.get('std_mapping', '?')}%  |  "
-            f"n={align.get('n_samples', '?')}  |  "
-            "Flagged = both IQR AND Grubbs agree"
+            f"Fails below {unique_floor:g}% uniquely mapped (fixed floor, R-ODAF). "
+            f"Mean {align.get('mean_mapping', '?')}% \u00b1 {align.get('std_mapping', '?')}%, "
+            f"n = {align.get('n_samples', '?')}. "
+            + (f"\u2193 = below the study's Q1 \u2212 {st.session_state.qc_iqr_k:g}\u00b7IQR "
+               f"({_low_fence:.1f}%), shown for information only. " if _low_fence is not None else "")
+            + ("Not pre-ticked: TempO-Seq library QC's mapped fraction is used instead."
+               if epa_ok else "")
         )
 
     # Layer 2 table
@@ -779,9 +1190,34 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
                 "PC1":    round(float(s.get("pc1", 0)), 2),
                 "PC2":    round(float(s.get("pc2", 0)), 2),
                 "Group":  s.get("condition", s.get("dose", "")),
+                "Replicate r": s.get("rep_cor"),
+                "Ncov5":  s.get("ncov5"),
+                "Nsig80": s.get("nsig80"),
+                "Gini":   s.get("gini"),
+                "Reasons": ", ".join(s.get("reasons") or []),
                 "Status": "\u26a0 OUTLIER" if s.get("flagged") else "\u2714 OK",
             })
-        with st.expander(f"PCA coordinates ({len(rows2)} samples)", expanded=False):
+        _thr = pca.get("thresholds") or {}
+        if _thr:
+            st.caption(
+                f"Fences ({_thr.get('fence_basis', 'run')}-wide, "
+                f"n = {_thr.get('fence_n_samples', '?')}, k = {_thr.get('iqr_k')}): "
+                f"Replicate r < {_thr.get('rep_cor_fence')} \u00b7 "
+                f"Ncov5 < {_thr.get('ncov5_fence')} \u00b7 "
+                f"Nsig80 < {_thr.get('nsig80_fence')} \u00b7 "
+                f"Gini > {_thr.get('gini_cutoff')}"
+                + (f" \u00b7 dendrogram h = {_thr['group_tree_height']}"
+                   if _thr.get("group_tree_height") else "")
+                + ". At most one replicate per dose is flagged."
+            )
+        for _ng in pca.get("noisy_groups") or []:
+            st.warning(
+                f"Noisy dose group **{_ng.get('group')}**: "
+                f"{', '.join(_ng.get('samples') or [])} are all below the "
+                f"{_ng.get('check')} limit, so none is flagged automatically. "
+                "Review before excluding."
+            )
+        with st.expander(f"PCA coordinates ({len(rows2)} samples)", expanded=True):
             st.dataframe(pd.DataFrame(rows2), use_container_width=True, hide_index=True)
 
     # Exclusion checkboxes
@@ -794,7 +1230,17 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
     # This prevents stale exclusions from a previous run from persisting.
     prev = set(st.session_state.get("exclude_samples", []))
     _qc_fresh = st.session_state.get("_qc_exclusions_set_for", "") == key_prefix
-    defaults = prev if (prev and _qc_fresh) else auto_exclude
+    defaults = prev if (prev and _qc_fresh) else preselect
+
+    # When the automatic set changes (EPA checkbox toggled, thresholds edited), re-tick
+    # the boxes to match it. A keyed checkbox ignores value= after its first render.
+    _auto_key = f"_auto_excl_{key_prefix}"
+    if st.session_state.get(_auto_key) is not None and \
+            set(st.session_state[_auto_key]) != preselect:
+        for samp in all_samples:
+            st.session_state[f"excl_{key_prefix}_{samp}"] = samp in preselect
+        defaults = preselect
+    st.session_state[_auto_key] = sorted(preselect)
 
     to_exclude = []
     n_cols = min(4, max(1, len(all_samples)))
@@ -802,10 +1248,47 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
     for i, samp in enumerate(all_samples):
         is_outlier = samp in auto_exclude
         label = f"{'⚠ ' if is_outlier else ''}{samp}"
+        if use_epa and samp in epa_failed:
+            label += f" ({EPA_FLAG_LABEL.get(epa_failed[samp], epa_failed[samp])})"
+        elif samp in align_outliers and not epa_ok:
+            label += f" (< {unique_floor:g}% uniquely mapped)"
+        elif samp in carried and not is_outlier:
+            label += " (Phase 1 review)"
         with cols[i % n_cols]:
             if st.checkbox(label, value=(samp in defaults), key=f"excl_{key_prefix}_{samp}"):
                 to_exclude.append(samp)
 
+    # A dose group left with fewer than 2 replicates can't be fitted
+    meta_df = st.session_state.get("meta_df")
+    if to_exclude and meta_df is not None and \
+            {"Sample_Name", "Treatment"} <= set(meta_df.columns):
+        _md = meta_df[meta_df["Sample_Name"].astype(str).isin(all_samples)].copy()
+        # build labels in plain Python: pandas string dtype keeps NaN through astype(str)
+        _doses = _md["Dose"] if "Dose" in _md.columns else [None] * len(_md)
+        _md["_grp"] = [str(t) if pd.isna(d) else f"{t} {d}" for t, d in zip(_md["Treatment"], _doses)]
+        _kept = _md[~_md["Sample_Name"].astype(str).isin(to_exclude)].groupby("_grp").size()
+        _thin = [g for g in _md["_grp"].unique() if _kept.get(g, 0) < 2]
+        if _thin:
+            st.warning("These groups would keep fewer than 2 replicates and drop out of the "
+                       "analysis: " + ", ".join(sorted(_thin)))
+
+    # Reasons for each exclusion, written next to the results when the run launches
+    st.session_state["_qc_exclusion_record"] = {
+        "excluded": {s: ([f"EPA: {epa_failed[s]}"] if use_epa and s in epa_failed else [])
+                        + ([f"low uniquely mapped (< {unique_floor:g}%)"]
+                           if s in align_outliers and not epa_ok else [])
+                        + (["PCA/replicate QC"] if s in pca_outliers else [])
+                        + (["Phase 1 review"] if s in carried and s not in auto_exclude else [])
+                        + ([] if s in preselect else ["manual"])
+                     for s in to_exclude},
+        "epa_library_qc": None if not epa_ok else {
+            "enabled": bool(use_epa),
+            "mode": epa.get("mode"),
+            "thresholds": epa.get("thresholds"),
+            "threshold_source": epa.get("threshold_source"),
+            "fence": epa.get("fence"),
+        },
+    }
     st.session_state["exclude_samples"] = to_exclude
     st.session_state["_qc_exclusions_set_for"] = key_prefix
     return to_exclude
@@ -869,7 +1352,7 @@ def display_results(run_dir: Path):
         sig_csv = deg_dir / "Custom_Filtered_DEGs.csv"
         if sig_csv.exists():
             with st.expander(f"\U0001f4ca Top DEGs ({min(30, n_degs)} shown)", expanded=True):
-                st.dataframe(pd.read_csv(sig_csv).head(30), use_container_width=True, hide_index=True)
+                st.dataframe(_sci_df(pd.read_csv(sig_csv).head(30)), use_container_width=True, hide_index=True)
             dl_cols = st.columns(4)
             for col, fname in zip(dl_cols, ["All_Results.csv", "Custom_Filtered_DEGs.csv",
                                              "Upregulated_Genes.csv", "Downregulated_Genes.csv"]):
@@ -935,7 +1418,7 @@ def display_results(run_dir: Path):
                             ec2.image(str(bar_img), use_container_width=True)
                     csv_path = enrich_dir / f"enrichment_{tag}.csv"
                     if csv_path.exists():
-                        st.dataframe(pd.read_csv(csv_path).head(30), use_container_width=True, hide_index=True)
+                        st.dataframe(_sci_df(pd.read_csv(csv_path).head(30)), use_container_width=True, hide_index=True)
                         st.download_button(
                             f"⬇ {label} results (CSV)",
                             csv_path.read_bytes(), file_name=csv_path.name, mime="text/csv",
@@ -964,10 +1447,10 @@ def display_results(run_dir: Path):
         ]
         if ds.get("bmd_performed") and ds.get("bmd_summary"):
             bms = ds["bmd_summary"]
-            median_bmd = round(float(_jv(bms, "median_bmd", 0)), 4)
+            median_bmd = _sci(_jv(bms, "median_bmd", 0))
             metrics.append((f"{median_bmd} \u03bcM", "Median Gene BMD"))
         if ds.get("tpod_performed") and ds.get("tpod_summary"):
-            tpod_val = round(float(_jv(ds["tpod_summary"], "tpod_value", 0)), 4)
+            tpod_val = _sci(_jv(ds["tpod_summary"], "tpod_value", 0))
             metrics.append((f"{tpod_val} \u03bcM", "tPOD (NTP 2018)"))
 
         mc = st.columns(len(metrics))
@@ -1021,10 +1504,11 @@ def display_results(run_dir: Path):
                     f1, f2, f3, f4 = st.columns(4)
                     f1.metric("Removed: BMD > max dose",
                                _jv(ntp, "n_removed_maxdose", 0),
-                               help=f"max dose = {round(float(_jv(ntp, 'max_dose', 0)), 4)} µM")
+                               help=f"max dose = {_sci(_jv(ntp, 'max_dose', 0))} µM")
                     f2.metric("Flagged: BMD extrapolated",
                                _jv(ntp, "n_extrapolated", 0),
-                               help=f"threshold = lowest_dose / {_jv(ntp, 'extrap_factor', 10)}")
+                               help=f"threshold = lowest_dose / {_jv(ntp, 'extrap_factor', 10)} "
+                                    f"= {_sci(_jv(ntp, 'extrap_threshold', 0))} µM")
                     f3.metric("Removed: BMDU/BMDL ratio",
                                _jv(ntp, "n_removed_ratio", 0),
                                help=f"ratio threshold = {_jv(ntp, 'ratio_threshold', 40)}")
@@ -1041,10 +1525,22 @@ def display_results(run_dir: Path):
         # ── tPOD highlight box ────────────────────────────────────────────────
         if ds.get("tpod_performed") and ds.get("tpod_summary"):
             tpod = ds["tpod_summary"]
+            # NTP 2018: a median BMD <10-fold below the lowest positive dose is
+            # reported only as such, without BMDL/BMDU.
+            if _jv(tpod, "tpod_below_extrap", False):
+                _tpod_txt = (f'{_sci(_jv(tpod, "tpod_value", 0))} \u03bcM '
+                             f'(&lt;10-fold below lowest dose, &lt;{_sci(_jv(tpod, "extrap_threshold", 0))} \u03bcM)')
+            elif all(isinstance(_jv(tpod, k, None), (int, float)) for k in ("tpod_bmdl", "tpod_bmdu")):
+                # jsonlite writes a missing value as null or "NA"; show the
+                # interval only when both bounds are real numbers.
+                _tpod_txt = (f'{_sci(_jv(tpod, "tpod_value", 0))} \u03bcM '
+                             f'(BMDL {_sci(_jv(tpod, "tpod_bmdl", 0))} \u2013 BMDU {_sci(_jv(tpod, "tpod_bmdu", 0))})')
+            else:
+                _tpod_txt = f'{_sci(_jv(tpod, "tpod_value", 0))} \u03bcM'
             st.markdown(
                 f'<div class="box-info" style="border-color:rgba(255,87,34,.4);background:rgba(255,87,34,.04)">'
                 f'\U0001f3af <b>Transcriptomic Point of Departure (tPOD): '
-                f'{round(float(_jv(tpod, "tpod_value", 0)), 4)} \u03bcM</b><br>'
+                f'{_tpod_txt}</b><br>'
                 f'Pathway: <b>{_jv(tpod, "tpod_pathway", "?")}</b> '
                 f'({_jv(tpod, "tpod_pathway_id", "")}) &nbsp;\u00b7&nbsp; '
                 f'Category: {_jv(tpod, "tpod_category", "?")} &nbsp;\u00b7&nbsp; '
@@ -1053,8 +1549,8 @@ def display_results(run_dir: Path):
                 f'Method: NTP 2018 gene set &nbsp;\u00b7&nbsp; '
                 f'{_jv(tpod, "n_pathways_tested", "?")} pathways tested<br>'
                 f'<span style="color:#7a90a4;font-size:.75rem">'
-                f'Gene-level median BMD: {round(float(_jv(tpod, "gene_level_median", 0)), 4)} \u03bcM '
-                f'&nbsp;\u00b7&nbsp; Gene-level Q25: {round(float(_jv(tpod, "gene_level_q25", 0)), 4)} \u03bcM'
+                f'Gene-level median BMD: {_sci(_jv(tpod, "gene_level_median", 0))} \u03bcM '
+                f'&nbsp;\u00b7&nbsp; Gene-level Q25: {_sci(_jv(tpod, "gene_level_q25", 0))} \u03bcM'
                 f'</span></div>',
                 unsafe_allow_html=True)
 
@@ -1070,7 +1566,7 @@ def display_results(run_dir: Path):
                                 "Method":       m.get("label", key),
                                 # None when no gene set qualified (e.g. nothing
                                 # cleared the coverage-gated method's threshold)
-                                "tPOD (µM)":    round(float(_val), 6) if _val is not None else None,
+                                "tPOD (µM)":    float(_unbox(_val)) if _val is not None else None,
                                 "Reference":    m.get("ref", ""),
                                 "Genes Used":   m.get("n_genes_used", ""),
                                 "Pathway":      m.get("pathway_name", ""),
@@ -1078,7 +1574,7 @@ def display_results(run_dir: Path):
                             })
                     if rows:
                         st.dataframe(
-                            pd.DataFrame(rows).sort_values("tPOD (µM)"),
+                            _sci_df(pd.DataFrame(rows).sort_values("tPOD (µM)")),
                             use_container_width=True, hide_index=True
                         )
 
@@ -1091,7 +1587,7 @@ def display_results(run_dir: Path):
                         if isinstance(info, dict):
                             crows.append({
                                 "Collection":   cat,
-                                "tPOD (µM)":    round(float(info.get("tpod_value", 0)), 6),
+                                "tPOD (µM)":    float(_unbox(info.get("tpod_value", 0))),
                                 "Pathway":      info.get("pathway_name", ""),
                                 "Pathway ID":   info.get("pathway_id", ""),
                                 "Genes":        info.get("n_genes", ""),
@@ -1100,7 +1596,7 @@ def display_results(run_dir: Path):
                             })
                     if crows:
                         st.dataframe(
-                            pd.DataFrame(crows).sort_values("tPOD (µM)"),
+                            _sci_df(pd.DataFrame(crows).sort_values("tPOD (µM)")),
                             use_container_width=True, hide_index=True
                         )
 
@@ -1115,12 +1611,12 @@ def display_results(run_dir: Path):
                                 "Pathway":      pw.get("name", ""),
                                 "ID":           pw.get("id", ""),
                                 "Category":     pw.get("category", ""),
-                                "Median BMD (µM)": round(float(pw.get("median_bmd", 0)), 6),
+                                "Median BMD (µM)": float(_unbox(pw.get("median_bmd", 0))),
                                 "Genes":        pw.get("n_genes", ""),
                                 "Coverage (%)": pw.get("coverage", ""),
                             })
                     if t5rows:
-                        st.dataframe(pd.DataFrame(t5rows), use_container_width=True, hide_index=True)
+                        st.dataframe(_sci_df(pd.DataFrame(t5rows)), use_container_width=True, hide_index=True)
 
             # ── Per-pathway dose-response curves ─────────────────────────────────
             # Each gene's already-fitted curve overlaid, for the top sensitive
@@ -1174,7 +1670,7 @@ def display_results(run_dir: Path):
         pw_csv = dr_dir / "pathway_bmd_summary.csv"
         if pw_csv.exists():
             with st.expander("\U0001f4ca Pathway BMD Summary (NTP 2018)", expanded=False):
-                st.dataframe(pd.read_csv(pw_csv).head(50), use_container_width=True, hide_index=True)
+                st.dataframe(_sci_df(pd.read_csv(pw_csv).head(50)), use_container_width=True, hide_index=True)
 
         # ── Model quality table ───────────────────────────────────────────────
         mq_csv = dr_dir / "model_quality_metrics.csv"
@@ -1284,6 +1780,9 @@ _defaults = {
     "fdr_relaxed":      0.05,
     "log2fc":           1.0,
     "read_thresh":      1_000_000,
+    "qc_iqr_k":         3.0,
+    "rodaf_dendro":     False,
+    "group_tree_height": 0.2,
     "dr_fdr":           0.05,
     "dr_criterion":     "AICc",
     "perform_bmd":      True,
@@ -1313,6 +1812,19 @@ _defaults = {
     "enrich_msigdb_c2": False,
     "enrich_padj":      0.05,
     "enrich_qvalue":    0.2,
+    # EPA library QC (TempO-Seq). "auto" thresholds are fitted on the data each time.
+    "epa_qc_enabled":    True,
+    "epa_fence_exclude": [],
+    "epa_min_mapd_frac": 0.50,
+    "epa_min_mapd_n":    300000,
+    "epa_nsig80_auto":   True,
+    "epa_min_nsig80":    1000.0,
+    "epa_ncov5_auto":    True,
+    "epa_min_ncov5":     5000.0,
+    "epa_gini_auto":     True,
+    "epa_max_gini":      0.95,
+    # Bulk RNA-seq alignment QC: fixed floor on STAR % uniquely mapped (R-ODAF FMR)
+    "rna_min_unique_pct": 50.0,
     "count_matrix_path": None,
     "count_matrix_df":  None,
     "exclude_samples":  [],
@@ -1321,6 +1833,10 @@ _defaults = {
     "_current_run_id":  None,   # tracks which run the current session state belongs to
     "_analysis_qc_run_id": None,  # tracks which run_name the QC was run for
 }
+# Restore tunable analysis parameters from the last session that touched them,
+# so a hot-reload / server restart / fresh tab doesn't silently fall back to
+# hardcoded defaults (see PERSISTED_PARAM_KEYS above for why this matters).
+_defaults.update(_load_persisted_params())
 for k, v in _defaults.items():
     if k not in st.session_state:
         st.session_state[k] = v
@@ -1359,6 +1875,9 @@ if "_app_initialized" not in st.session_state:
     st.session_state._analysis_qc_run_id = None
     st.session_state._current_run_id = None
     st.session_state._phase1_transferred = False
+    # Results are only shown automatically for a pipeline run started in this
+    # browser session. A run still in progress (e.g. after a page refresh) is adopted.
+    st.session_state._session_run_start = state.get("start_time") if running else None
 
 # Also reset stale state when pipeline isn't running and status is from a previous session
 if not running and state.get("status") in ("completed", "failed", "stopped"):
@@ -1628,7 +2147,7 @@ def _build_params(
         "fdr_strict":         st.session_state.fdr_strict,
         "fdr_relaxed":        st.session_state.fdr_relaxed,
         "log2fc_threshold":   st.session_state.log2fc,
-        "read_threshold":     st.session_state.read_thresh,
+        "read_threshold":     _effective_read_thresh(),
         "dr_fdr":             st.session_state.dr_fdr,
         "dr_criterion":       st.session_state.dr_criterion,
         "perform_bmd":        st.session_state.perform_bmd,
@@ -1645,6 +2164,9 @@ def _build_params(
         "pathway_min_coverage": st.session_state.pathway_min_coverage,
         "fold_change_min":    st.session_state.fold_change_min,
         "exclude_samples":    ",".join(exclude_samples or []),
+        **_qc_cli_settings(),
+        "qc_ref_counts":      _qc_reference_files(outdir)[0],
+        "qc_ref_metadata":    _qc_reference_files(outdir)[1],
         # TempO-Seq platform
         "platform":           "temposeq" if platform_temposeq else "rnaseq",
         "temposeq_manifest":  temposeq_manifest_path or "",
@@ -1663,6 +2185,19 @@ def _launch_with_params(params_dict: dict, run_name: str, mode: str = "full", ph
     params_file = Path(outdir) / "nextflow_params.json"
     params_file.write_text(json.dumps(params_dict, indent=2))
 
+    # Keep the sample-QC decisions with the results, so a tPOD can be traced back to
+    # the exact sample set and the thresholds that produced it
+    if phase != "preprocess" and run_name:
+        record = dict(st.session_state.get("_qc_exclusion_record") or {})
+        record["exclude_samples"] = [x for x in str(params_dict.get("exclude_samples", "")).split(",") if x]
+        record["written"] = datetime.now().isoformat(timespec="seconds")
+        try:
+            run_dir = Path(outdir) / "runs" / run_name
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "sample_qc_exclusions.json").write_text(json.dumps(record, indent=2, default=str))
+        except OSError:
+            pass
+
     cmd = [
         "nextflow", "run", str(MAIN_NF),
         "-profile", profile,
@@ -1675,9 +2210,11 @@ def _launch_with_params(params_dict: dict, run_name: str, mode: str = "full", ph
 
     pid = launch_pipeline(cmd, str(PIPELINE_DIR))
     _save_pid(pid)
+    _start_time = datetime.now().isoformat()
+    st.session_state._session_run_start = _start_time
     _save_state({
         "status":     "running",
-        "start_time": datetime.now().isoformat(),
+        "start_time": _start_time,
         "pid":        pid,
         "mode":       mode,
         "phase":      phase,
@@ -1850,10 +2387,27 @@ def _validate_full(
 
     if not MAIN_NF.exists():
         issues.append("main.nf not found")
-    if not st.session_state.accessions:
+    if fastq_source == "Download from SRA" and not st.session_state.accessions:
         issues.append("No SRR accessions loaded")
     if not st.session_state.meta_path:
         issues.append("No metadata uploaded")
+
+    # Local reads: every metadata sample needs its FASTQ file(s) in the chosen folder
+    local_dir = fastq_dir_val if fastq_source == "Local FASTQs (raw)" else (
+        trimmed_dir_val if fastq_source == "Local FASTQs (already trimmed)" else None)
+    meta_df = st.session_state.get("meta_df")
+    if local_dir and Path(local_dir).is_dir() and meta_df is not None and len(meta_df.columns):
+        trimmed = fastq_source == "Local FASTQs (already trimmed)"
+        id_col, sids = _metadata_sample_ids(meta_df)
+        missing = [sid for sid in sids if not _find_local_fastqs(local_dir, sid, layout, trimmed)]
+        if missing:
+            want = "<sample>_1 and _2 (or _R1/_R2)" if layout == "PE" else "<sample> or <sample>_1"
+            issues.append(
+                f"{len(missing)}/{len(sids)} samples (column '{id_col}') have no FASTQ in "
+                f"{local_dir} — expected {want} .fastq.gz/.fq.gz. Missing: "
+                + ", ".join(missing[:5]) + (" …" if len(missing) > 5 else ""))
+        if layout == "SE" and sids and _find_local_fastqs(local_dir, sids[0], "PE", trimmed):
+            issues.append("FASTQs look paired-end (_1/_2 files) — set Library layout to PE in the sidebar")
     if no_aligner and not use_pseudo:
         issues.append("No aligner \u2014 enable Salmon pseudomapping")
 
@@ -1883,6 +2437,28 @@ def _validate_full(
         issues.append(f"FASTQ dir not found: {fastq_dir_val}")
     if fastq_source == "Local FASTQs (already trimmed)" and trimmed_dir_val and not Path(trimmed_dir_val).is_dir():
         issues.append(f"Trimmed FASTQ dir not found: {trimmed_dir_val}")
+
+    # Free disk space: alignment writes trimmed reads, BAMs and STAR sort files for
+    # many samples at once. A full disk truncates BAMs silently.
+    _checked = set()
+    for _label, _p in (("output", outdir), ("work", workdir)):
+        _probe = Path(_p)
+        while not _probe.exists() and _probe != _probe.parent:
+            _probe = _probe.parent
+        try:
+            _dev = _probe.stat().st_dev
+            if _dev in _checked:
+                continue
+            _checked.add(_dev)
+            _free_gb = shutil.disk_usage(_probe).free / 1e9
+        except OSError:
+            continue
+        if _free_gb < 20:
+            issues.append(f"Only {_free_gb:.0f} GB free on the {_label} disk ({_probe}) "
+                          "— free space before running (alignment needs ~100 GB+)")
+        elif _free_gb < 100:
+            warnings.append(f"{_free_gb:.0f} GB free on the {_label} disk ({_probe}) "
+                            "— may be too little for alignment of many samples")
 
     # Optional-module references: absent means the module is skipped, not that
     # the run is invalid — so these are warnings, not issues.
@@ -1926,7 +2502,7 @@ with tab_full:
         st.markdown('<p class="sec">\U0001f4e5 SRA Accessions / Metadata</p>', unsafe_allow_html=True)
         method = st.radio(
             "Input method",
-            ["Paste accessions", "Upload metadata (xlsx)"],
+            ["Paste accessions", "Upload metadata (csv/xlsx)"],
             horizontal=True, label_visibility="collapsed",
         )
 
@@ -1954,17 +2530,17 @@ with tab_full:
                     st.session_state.meta_path = str(mp)
                     st.info("Stub metadata created \u2014 upload a proper metadata file before running.")
         else:
-            mf = st.file_uploader("Upload metadata", type=["xlsx", "xls", "csv"], key="meta_full")
+            mf = st.file_uploader("Upload metadata", type=["xlsx", "xls", "csv", "tsv", "txt"], key="meta_full")
             if mf:
                 try:
-                    df = pd.read_csv(mf) if mf.name.endswith(".csv") else pd.read_excel(mf)
+                    df = _read_metadata_upload(mf)
                     srr_col = None
                     for c in df.columns:
                         if df[c].astype(str).str.match(r"^[SED]RR\d+$").any():
                             srr_col = c
                             break
-                    if srr_col:
-                        st.session_state.accessions = df[srr_col].dropna().astype(str).str.strip().tolist()
+                    st.session_state.accessions = (
+                        df[srr_col].dropna().astype(str).str.strip().tolist() if srr_col else [])
                     Path(outdir).mkdir(parents=True, exist_ok=True)
                     # Save as-is — column mapping happens in DESeq2/DRomics tab
                     if mf.name.endswith(".csv"):
@@ -1976,7 +2552,14 @@ with tab_full:
                         mp.write_bytes(mf.read())
                     st.session_state.meta_path = str(mp)
                     st.session_state.meta_df = df
-                    st.success(f"\u2714 {len(df)} rows, {len(st.session_state.accessions)} SRR IDs found")
+                    if srr_col:
+                        st.success(f"\u2714 {len(df)} rows, {len(st.session_state.accessions)} SRR IDs found")
+                    else:
+                        _id_col, _sids = _metadata_sample_ids(df)
+                        st.success(
+                            f"\u2714 {len(df)} rows \u2014 {len(_sids)} sample IDs from column "
+                            f"'{_id_col}' (e.g. {', '.join(_sids[:3])}). Select a local FASTQ "
+                            "source below; files are matched by these IDs.")
                     with st.expander("Preview"):
                         st.dataframe(df.head(10), use_container_width=True, hide_index=True)
                 except Exception as e:
@@ -2194,21 +2777,25 @@ with tab_full:
     current_phase  = state.get("phase", "")
     current_status = "running" if running else state.get("status", "idle")
 
-    # Detect count matrix — check all possible locations
-    _count_matrix_path = None
-    for _candidate in [
-        Path(outdir) / "counts" / "gene_counts.csv",
-        Path(outdir) / "counts" / "gene_count_matrix.csv",
-        Path(outdir) / "counts" / "salmon_pseudo_gene_counts.csv",
-        Path(outdir) / "counts" / "salmon_counts_matrix.csv",
-    ]:
-        if _candidate.exists():
-            _count_matrix_path = _candidate
-            break
+    # Detect count matrix. Several can coexist in counts/ (featureCounts, Salmon,
+    # TempO-Seq, or left over from an older study in the same outdir), so take the
+    # one written most recently — that is the one the last Phase 1 run produced.
+    _count_candidates = [
+        c for c in (
+            Path(outdir) / "counts" / "gene_count_matrix.csv",
+            Path(outdir) / "counts" / "gene_counts.csv",
+            Path(outdir) / "counts" / "salmon_pseudo_gene_counts.csv",
+            Path(outdir) / "counts" / "salmon_counts_matrix.csv",
+        ) if c.exists()
+    ]
+    _count_matrix_path = (max(_count_candidates, key=lambda c: c.stat().st_mtime)
+                          if _count_candidates else None)
 
     phase1_done = (
         current_status in ("completed", "review")
         and current_phase == "preprocess"
+        # only a preprocessing run started in this session — not one left on disk
+        and state.get("start_time") == st.session_state.get("_session_run_start")
     )
     phase1_outputs_exist = _count_matrix_path is not None
 
@@ -2262,7 +2849,8 @@ with tab_full:
                 pass
 
         if all_samples:
-            exclude_list = _show_qc_review(outlier_flags, all_samples, key_prefix="full", run_name=run_name_full)
+            exclude_list = _show_qc_review(outlier_flags, all_samples, key_prefix="full", run_name=run_name_full,
+                                           epa=get_epa_qc("full"))
             if exclude_list:
                 st.warning(f"Will exclude: **{', '.join(exclude_list)}**")
         else:
@@ -2311,6 +2899,9 @@ with tab_full:
             st.session_state.count_matrix_path = str(_count_matrix_path)
             st.session_state.meta_path = meta_for_phase2
             st.session_state.exclude_samples = exclude_list
+            # Step 1 in the analysis tab rebuilds the exclusion list; keep the Phase 1
+            # review decisions (including manual ticks) so they are pre-ticked again there
+            st.session_state._phase1_exclusions = list(exclude_list)
             # Clear stale QC state from any previous analysis run
             st.session_state._analysis_qc_run_id = None
             st.session_state._qc_valid = False
@@ -2407,6 +2998,11 @@ with tab_analysis:
                     saved_path = Path(outdir) / "uploaded_counts.csv"
                     df_counts.to_csv(saved_path, index=False)
                     st.session_state.count_matrix_path = str(saved_path)
+                    # New data: any run folder from before is no longer "ours"
+                    _upload_id = (count_file.name, count_file.size)
+                    if st.session_state.get("_last_count_upload") != _upload_id:
+                        st.session_state["_last_count_upload"] = _upload_id
+                        st.session_state.pop("_fresh_run_analysis", None)
                     st.success(f"\u2714 {df_counts.shape[0]} genes \u00d7 {df_counts.shape[1]} columns")
                     with st.expander("Preview"):
                         st.dataframe(df_counts.head(20), use_container_width=True, hide_index=True)
@@ -2415,7 +3011,8 @@ with tab_analysis:
 
         st.markdown('<p class="sec">\U0001f4cb Metadata</p>', unsafe_allow_html=True)
         if st.session_state.meta_path and st.session_state.meta_df is not None:
-            _meta_mapped = bool(st.session_state.chemicals) and "Treatment" in st.session_state.meta_df.columns
+            _meta_mapped = bool(st.session_state.chemicals) and all(
+                c in st.session_state.meta_df.columns for c in ("Sample_Name", "Treatment", "Dose"))
             st.markdown(
                 f'<div class="box-info">\u2714 Metadata loaded: '
                 f'{len(st.session_state.meta_df)} samples'
@@ -2433,7 +3030,7 @@ with tab_analysis:
                 elif st.button("\u2714 Apply mapping", key="apply_colmap_remap"):
                     df_mapped = _apply_column_mapping(st.session_state.meta_df, col_map)
                     Path(outdir).mkdir(parents=True, exist_ok=True)
-                    mp = Path(outdir) / "metadata_input.csv"
+                    mp = Path(outdir) / "analysis_metadata.csv"
                     df_mapped.to_csv(mp, index=False)
                     st.session_state.meta_df = df_mapped
                     st.session_state.meta_path = str(mp)
@@ -2457,13 +3054,12 @@ with tab_analysis:
             st.caption("Upload your metadata file — you'll map columns in the next step")
             meta_upload = st.file_uploader(
                 "Metadata CSV or XLSX",
-                type=["csv", "xlsx", "xls"], label_visibility="collapsed", key="meta_analysis",
+                type=["csv", "tsv", "txt", "xlsx", "xls"], label_visibility="collapsed", key="meta_analysis",
             )
 
             if meta_upload:
                 try:
-                    df_m_raw = (pd.read_csv(meta_upload) if meta_upload.name.endswith(".csv")
-                                else pd.read_excel(meta_upload))
+                    df_m_raw = _read_metadata_upload(meta_upload)
                     st.session_state._meta_raw = df_m_raw
 
                     with st.expander("Raw preview", expanded=False):
@@ -2482,7 +3078,7 @@ with tab_analysis:
                         if st.button("\u2714 Apply mapping & load", key="apply_colmap_analysis"):
                             df_m = _apply_column_mapping(df_m_raw, col_map)
                             Path(outdir).mkdir(parents=True, exist_ok=True)
-                            mp = Path(outdir) / "metadata_input.csv"
+                            mp = Path(outdir) / "analysis_metadata.csv"
                             df_m.to_csv(mp, index=False)
                             st.session_state.meta_df = df_m
                             st.session_state.meta_path = str(mp)
@@ -2548,7 +3144,33 @@ with tab_analysis:
 
         st.markdown('<p class="sec">\U0001f3f7 Run Name</p>', unsafe_allow_html=True)
         run_name_analysis = _make_run_name(treatment_a, control_a)
+        _run_suffix = st.text_input(
+            "Run name suffix (optional)", key="run_suffix_analysis",
+            placeholder="e.g. Exp2",
+            help="Keeps separate result folders for the same comparison "
+                 "(e.g. different experiments or settings).",
+        )
+        _run_suffix = re.sub(r"[^A-Za-z0-9]+", "_", _run_suffix.strip()).strip("_")
+        if _run_suffix:
+            run_name_analysis = f"{run_name_analysis}_{_run_suffix}"
         st.code(run_name_analysis, language=None)
+
+        # Guard against silently overwriting (and mixing with) an earlier run.
+        # A run whose QC was started in this session is "ours" and not warned on.
+        _run_dir_a = Path(outdir) / "runs" / run_name_analysis
+        _old_results = _existing_run_results(_run_dir_a)
+        _run_is_fresh = st.session_state.get("_fresh_run_analysis") == run_name_analysis
+        overwrite_ok_a = True
+        if _old_results and not _run_is_fresh:
+            _mtime = max(p.stat().st_mtime for p in _old_results)
+            st.warning(
+                f"A run named **{run_name_analysis}** already exists "
+                f"(last modified {datetime.fromtimestamp(_mtime):%Y-%m-%d %H:%M}). "
+                "Running again deletes its previous results. "
+                "Add a suffix above to keep both."
+            )
+            overwrite_ok_a = st.checkbox(
+                "Overwrite existing results", key=f"overwrite_{run_name_analysis}")
 
     with dR:
         st.markdown('<p class="sec">\U0001f4e1 Status</p>', unsafe_allow_html=True)
@@ -2566,6 +3188,8 @@ with tab_analysis:
             a_issues.append("Select at least one analysis (DESeq2 or DRomics)")
         if treatment_a and control_a and treatment_a == control_a:
             a_issues.append("Treatment = Control")
+        if not overwrite_ok_a:
+            a_issues.append("Run folder already has results — add a suffix or tick 'Overwrite'")
 
         if not a_issues:
             st.markdown('<div class="box-info">\u2714 Ready</div>', unsafe_allow_html=True)
@@ -2580,6 +3204,10 @@ with tab_analysis:
             use_container_width=True, type="primary",
             key="analysis_qc",
         ):
+            # Start from a clean run folder so old and new results never mix
+            if not _run_is_fresh:
+                _clear_run_results(_run_dir_a)
+            st.session_state["_fresh_run_analysis"] = run_name_analysis
             # Subset count matrix and metadata to selected treatment/control
             sub_counts, sub_meta, n_sub = _subset_for_comparison(
                 st.session_state.count_matrix_path,
@@ -2604,8 +3232,18 @@ with tab_analysis:
                     "--treatment", treatment_a,
                     "--control",   control_a,
                     "--outdir",    str(_qc_outdir),
-                    "--read_thresh", str(st.session_state.read_thresh),
+                    "--read_thresh", str(_effective_read_thresh()),
                     "--mode",      "deseq2",
+                ]
+                _qc_set = _qc_cli_settings()
+                _ref_counts, _ref_meta = _qc_reference_files(outdir)
+                _qc_cmd += [
+                    "--gini_cutoff",       str(_qc_set["gini_cutoff"]),
+                    "--qc_iqr_k",          str(_qc_set["qc_iqr_k"]),
+                    "--group_tree_height", str(_qc_set["group_tree_height"]),
+                    "--ref_counts",        _ref_counts,
+                    "--ref_metadata",      _ref_meta,
+                    "--qc_library_flags",  str(_qc_set["qc_library_flags"]).upper(),
                 ]
 
                 with st.spinner(f"Running PCA outlier detection on {n_sub} samples..."):
@@ -2799,7 +3437,8 @@ with tab_analysis:
                     ]
 
         if analysis_all_samples:
-            analysis_exclude = _show_qc_review(analysis_flags, analysis_all_samples, key_prefix="analysis", run_name=run_name_analysis)
+            analysis_exclude = _show_qc_review(analysis_flags, analysis_all_samples, key_prefix="analysis",
+                                              run_name=run_name_analysis, epa=get_epa_qc("analysis"))
             if analysis_exclude:
                 st.warning(f"Will exclude: **{', '.join(analysis_exclude)}**")
         else:
@@ -2812,6 +3451,8 @@ with tab_analysis:
         st.markdown("### \U0001f52c Step 3: Run Analysis")
 
         a2_issues = []
+        if not overwrite_ok_a:
+            a2_issues.append("Run folder already has results — add a suffix or tick 'Overwrite'")
         if not st.session_state.count_matrix_path:
             a2_issues.append("No count matrix")
         if not st.session_state.meta_path:
@@ -2839,6 +3480,17 @@ with tab_analysis:
                 use_container_width=True, type="primary",
                 key="run_deseq2_only",
             ):
+                if not _run_is_fresh:
+                    # Re-running into an existing folder without a fresh QC step:
+                    # drop the previous results and rebuild the subset from the
+                    # currently loaded data (the old subset may be from other data)
+                    _clear_run_results(_run_dir_a)
+                    _sc, _sm, _ = _subset_for_comparison(
+                        st.session_state.count_matrix_path, st.session_state.meta_df,
+                        treatment_a, control_a, outdir, run_name_analysis)
+                    if _sc:
+                        _analysis_counts, _analysis_meta = _sc, _sm
+                    st.session_state["_fresh_run_analysis"] = run_name_analysis
                 params = _build_params(
                     "direct",
                     treatment=treatment_a, control=control_a, run_name=run_name_analysis,
@@ -2867,6 +3519,17 @@ with tab_analysis:
                 use_container_width=True, type="primary",
                 key="run_dromics_only",
             ):
+                if not _run_is_fresh:
+                    # Re-running into an existing folder without a fresh QC step:
+                    # drop the previous results and rebuild the subset from the
+                    # currently loaded data (the old subset may be from other data)
+                    _clear_run_results(_run_dir_a)
+                    _sc, _sm, _ = _subset_for_comparison(
+                        st.session_state.count_matrix_path, st.session_state.meta_df,
+                        treatment_a, control_a, outdir, run_name_analysis)
+                    if _sc:
+                        _analysis_counts, _analysis_meta = _sc, _sm
+                    st.session_state["_fresh_run_analysis"] = run_name_analysis
                 params = _build_params(
                     "direct",
                     treatment=treatment_a, control=control_a, run_name=run_name_analysis + "_dromics",
@@ -2895,6 +3558,17 @@ with tab_analysis:
                 use_container_width=True,
                 key="run_both_analysis",
             ):
+                if not _run_is_fresh:
+                    # Re-running into an existing folder without a fresh QC step:
+                    # drop the previous results and rebuild the subset from the
+                    # currently loaded data (the old subset may be from other data)
+                    _clear_run_results(_run_dir_a)
+                    _sc, _sm, _ = _subset_for_comparison(
+                        st.session_state.count_matrix_path, st.session_state.meta_df,
+                        treatment_a, control_a, outdir, run_name_analysis)
+                    if _sc:
+                        _analysis_counts, _analysis_meta = _sc, _sm
+                    st.session_state["_fresh_run_analysis"] = run_name_analysis
                 params = _build_params(
                     "direct",
                     treatment=treatment_a, control=control_a, run_name=run_name_analysis,
@@ -2941,7 +3615,9 @@ with tab_analysis:
 
     _analysis_has_results = _analysis_has_deg or _analysis_has_dromics
 
-    if _analysis_has_results and not running:
+    # Only results produced in this session — older runs live in the Results tab
+    _analysis_ran_here = st.session_state.get("_fresh_run_analysis") == run_name_analysis
+    if _analysis_has_results and _analysis_ran_here and not running:
         st.markdown("---")
         st.markdown("### \U0001f4ca Step 4: Results")
 
@@ -2988,7 +3664,7 @@ with tab_analysis:
                 _sig_csv = _inline_deg_dir / "Custom_Filtered_DEGs.csv"
                 if _sig_csv.exists():
                     with st.expander(f"\U0001f4ca Top DEGs ({min(30, _n_degs)} shown)", expanded=True):
-                        st.dataframe(pd.read_csv(_sig_csv).head(30), use_container_width=True, hide_index=True)
+                        st.dataframe(_sci_df(pd.read_csv(_sig_csv).head(30)), use_container_width=True, hide_index=True)
                     _dl_cols = st.columns(4)
                     for _dlc, _fname in zip(_dl_cols, ["All_Results.csv", "Custom_Filtered_DEGs.csv",
                                                         "Upregulated_Genes.csv", "Downregulated_Genes.csv"]):
@@ -3019,10 +3695,10 @@ with tab_analysis:
                 ]
                 if _ds.get("bmd_performed") and _ds.get("bmd_summary"):
                     _bms = _ds["bmd_summary"]
-                    _median_bmd = round(float(_jv(_bms, "median_bmd", 0)), 4)
+                    _median_bmd = _sci(_jv(_bms, "median_bmd", 0))
                     _metrics.append((f"{_median_bmd} \u03bcM", "Median Gene BMD"))
                 if _ds.get("tpod_performed") and _ds.get("tpod_summary"):
-                    _tpod_val = round(float(_jv(_ds["tpod_summary"], "tpod_value", 0)), 4)
+                    _tpod_val = _sci(_jv(_ds["tpod_summary"], "tpod_value", 0))
                     _metrics.append((f"{_tpod_val} \u03bcM", "tPOD (NTP 2018)"))
 
                 _mc2 = st.columns(len(_metrics))
@@ -3044,7 +3720,7 @@ with tab_analysis:
                     st.markdown(
                         f'<div class="box-info" style="border-color:rgba(255,87,34,.4);background:rgba(255,87,34,.04)">'
                         f'\U0001f3af <b>tPOD: '
-                        f'{round(float(_jv(_tpod, "tpod_value", 0)), 4)} \u03bcM</b> &nbsp;\u00b7&nbsp; '
+                        f'{_sci(_jv(_tpod, "tpod_value", 0))} \u03bcM</b> &nbsp;\u00b7&nbsp; '
                         f'Pathway: <b>{_jv(_tpod, "tpod_pathway", "?")}</b> '
                         f'({_jv(_tpod, "tpod_pathway_id", "")}) &nbsp;\u00b7&nbsp; '
                         f'{_jv(_tpod, "tpod_n_genes", "?")} genes &nbsp;\u00b7&nbsp; '
@@ -3103,10 +3779,130 @@ with tab_params:
         st.number_input("Relaxed FDR", min_value=0.01,  max_value=0.2, step=0.01, key="fdr_relaxed")
     with d2:
         st.number_input("log2FC threshold",   min_value=0.0, max_value=5.0, step=0.1, key="log2fc")
-        st.number_input("Min reads / sample", min_value=0,   step=100000, key="read_thresh")
+        st.number_input("Min reads / sample", min_value=0,   step=100000, key="read_thresh",
+                        disabled=_tempo_library_qc_on(),
+                        help="Samples with fewer total counts are dropped before analysis. "
+                             "For TempO-Seq with library QC on, this is replaced by "
+                             "'Min mapped reads' under Sample QC, and is not applied.")
+        if _tempo_library_qc_on():
+            st.caption("Not applied: TempO-Seq library QC sets the read filter "
+                       "(see Sample QC below).")
     with d3:
         st.number_input("CPM threshold", value=1.0, min_value=0.0, step=0.1, key="cpm_thresh")
         st.slider("Min proportion expressed", 0.0, 1.0, 0.75, 0.05, key="min_prop")
+
+    st.divider()
+    st.markdown("#### Sample QC")
+    st.caption(
+        "Technical metrics (R-ODAF): Ncov5 and Nsig80 fail below the study-wide "
+        "Q1 − k·IQR fence; Gini fails above 0.95 (TempO-Seq) / 0.99 (RNA-seq). "
+        "Replicate concordance: a sample fails when its correlation with its own "
+        "dose-group replicates falls below the study-wide Q1 − k·IQR fence. "
+        "At most one replicate per dose is flagged; if two or more are low, the dose "
+        "is reported as a noisy group instead."
+    )
+    q1, q2, q3 = st.columns(3)
+    with q1:
+        st.number_input("IQR multiplier (k)", min_value=1.0, max_value=5.0, step=0.5,
+                        key="qc_iqr_k",
+                        help="3 = Tukey outer fence (R-ODAF default); 1.5 = stricter inner fence")
+    with q2:
+        st.checkbox("Also use R-ODAF within-dose dendrogram", key="rodaf_dendro",
+                    help="1 − Spearman distance, average linkage; samples outside the "
+                         "largest cluster of their dose group are flagged")
+    with q3:
+        st.number_input("Dendrogram cut height", min_value=0.01, max_value=1.0, step=0.05,
+                        key="group_tree_height", disabled=not st.session_state.rodaf_dendro,
+                        help="R-ODAF default 0.2 (Spearman ρ ≈ 0.8)")
+
+    st.markdown("##### RNA-seq library QC")
+    _rna_off = bool(is_temposeq)        # greyed out for TempO-Seq
+    st.caption(
+        "Bulk RNA-seq follows R-ODAF (Verheijen et al. 2022). A sample fails when fewer "
+        "than this share of its reads map uniquely (STAR log); there is no cap on how many "
+        "can fail, and unusually high mapping is never flagged. The read filter is "
+        "*Min reads / sample* in the DESeq2 section (R-ODAF: 1,000,000, i.e. 10% of a "
+        "10 M target depth). Ncov5, Nsig80 and Gini (> 0.99) are checked by the "
+        "expression QC above."
+    )
+    if _rna_off:
+        st.info("RNA-seq library QC applies to bulk RNA-seq only. TempO-Seq uses the "
+                "library QC below.")
+    st.number_input("Min uniquely mapped (%)", min_value=0.0, max_value=100.0, step=5.0,
+                    key="rna_min_unique_pct", disabled=_rna_off,
+                    help="R-ODAF default: 50%. Typical values depend on library type and "
+                         "species; total-RNA libraries usually map lower than poly-A.")
+
+    st.markdown("##### TempO-Seq library QC")
+    _lib_off = not is_temposeq          # greyed out for bulk RNA-seq
+    st.caption(
+        "Based on EPA's count-based sample QC (Harrill et al. 2021). A sample fails on the first of: "
+        "low mapped fraction, low mapped reads, low Nsig80, low Ncov5, high Gini. "
+        "Thresholds marked *from data* are Tukey fences (the IQR multiplier k above), "
+        "fitted per batch when every batch has at least 30 samples, otherwise study-wide. "
+        "Mapped fraction needs the raw files, so it is skipped for an uploaded count matrix. "
+        "These flags catch failed libraries, not cytotoxicity. Turn exclusion on or off in "
+        "the QC review. While it is on, *Min mapped reads* replaces the DESeq2 "
+        "*Min reads / sample* filter."
+    )
+    if _lib_off:
+        st.info("TempO-Seq library QC applies to TempO-Seq data only. Select the TempO-Seq "
+                "platform in the sidebar to use it. Bulk RNA-seq uses *Min reads / sample* "
+                "and the expression QC above.")
+
+    # Fill the "from data" boxes with the values the last QC run derived, so unticking
+    # "from data" starts from the fitted number rather than a generic default.
+    _epa_last = (st.session_state.get("_epa_qc_cache") or {}).get("result") or {}
+    _epa_thr = {} if "error" in _epa_last else (_epa_last.get("thresholds") or {})
+    for _auto, _key, _tk in (("epa_nsig80_auto", "epa_min_nsig80", "min_nsig80"),
+                             ("epa_ncov5_auto", "epa_min_ncov5", "min_ncov5"),
+                             ("epa_gini_auto", "epa_max_gini", "max_gini")):
+        if st.session_state[_auto] and _epa_thr.get(_tk) is not None:
+            st.session_state[_key] = round(float(_epa_thr[_tk]), 4 if _tk == "max_gini" else 0)
+
+    _meta_for_fence = st.session_state.get("meta_df")
+    _treat_opts = set(st.session_state.epa_fence_exclude)
+    if _meta_for_fence is not None and "Treatment" in _meta_for_fence.columns:
+        _treat_opts |= set(_meta_for_fence["Treatment"].dropna().astype(str))
+    st.multiselect(
+        "Leave out of fence calculation", sorted(_treat_opts), key="epa_fence_exclude",
+        disabled=_lib_off,
+        help="Treatments whose wells should not shape the data-derived thresholds, such as "
+             "a viability control (e.g. Staurosporine). Dying wells would otherwise widen "
+             "the distribution and hide themselves. They are still checked against the "
+             "thresholds.",
+    )
+    e1, e2 = st.columns(2)
+    with e1:
+        st.number_input("Min mapped fraction", min_value=0.0, max_value=1.0, step=0.05,
+                        key="epa_min_mapd_frac", disabled=_lib_off,
+                        help="EPA: 0.50. Needs raw files (Phase 1).")
+    with e2:
+        st.number_input("Min mapped reads", min_value=0, step=50000, key="epa_min_mapd_n",
+                        disabled=_lib_off,
+                        help="EPA: 300,000, which is 10% of their 3 M target depth.")
+    e3, e4, e5 = st.columns(3)
+    with e3:
+        st.checkbox("Nsig80 from data", key="epa_nsig80_auto", disabled=_lib_off)
+        st.number_input("Min Nsig80", min_value=0.0, step=100.0, key="epa_min_nsig80",
+                        disabled=_lib_off or st.session_state.epa_nsig80_auto)
+    with e4:
+        st.checkbox("Ncov5 from data", key="epa_ncov5_auto", disabled=_lib_off)
+        st.number_input("Min Ncov5", min_value=0.0, step=100.0, key="epa_min_ncov5",
+                        disabled=_lib_off or st.session_state.epa_ncov5_auto)
+    with e5:
+        st.checkbox("Gini from data", key="epa_gini_auto", disabled=_lib_off,
+                    help="After Phase 1 this means EPA's fixed 0.95 (full probe set). For an "
+                         "uploaded count matrix it is a data fence, because the matrix may be "
+                         "gene-level or a filtered probe set.")
+        st.number_input("Max Gini", min_value=0.0, max_value=1.0, step=0.01, format="%.4f",
+                        key="epa_max_gini", disabled=_lib_off or st.session_state.epa_gini_auto)
+    if _lib_off:
+        pass
+    elif _epa_last and "error" not in _epa_last:
+        st.caption("Last QC run: " + _epa_threshold_text(_epa_last))
+    else:
+        st.caption("The data-derived values appear here once the QC review has run.")
 
     st.divider()
     st.markdown("#### Pathway Enrichment (ORA)")
@@ -3344,3 +4140,7 @@ with tab_results:
             display_results(selected_run["path"])
         else:
             st.info(f"Found {len(runs)} run(s). Select one and click **Load** to view.")
+
+# Persist tunable analysis parameters at the end of every script run, so the
+# latest values survive a hot-reload / server restart / fresh browser tab.
+_save_persisted_params()
