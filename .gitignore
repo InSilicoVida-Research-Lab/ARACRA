@@ -13,8 +13,10 @@ ARACRA/.env
 ARACRA/.app.pid
 ARACRA/.pipeline_state.json
 ARACRA/.pipeline.pid
-# nextflow.config IS tracked as a template; setup.sh overwrites it locally.
+# nextflow.config IS tracked; setup.sh writes machine settings here instead.
 ARACRA/nextflow.config.local
+ARACRA/aracra_versions.txt
+ARACRA/setup_r_install.log
 
 # ── Nextflow runtime ─────────────────────────────────────────────────────────
 .nextflow/

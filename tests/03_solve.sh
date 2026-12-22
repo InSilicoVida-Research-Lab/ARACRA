@@ -28,6 +28,7 @@ if [ -z "$SOLVER" ]; then
     skip "no conda/mamba on PATH — cannot test the solve here"
     skip "pinned solve"
     skip "unpinned solve"
+    skip "R/Bioconductor solve"
     summary
     exit 0
 fi
@@ -71,6 +72,22 @@ if "$SOLVER" create --dry-run -p "$TMP_PREFIX" \
 else
     fail "fallback spec does NOT resolve either — channel or base-env problem, not the floors"
     tail -12 "${OUTDIR}/solve_unpinned.log" | sed 's/^/    /'
+fi
+
+section "R / Bioconductor solve"
+# Solved on its own: an R conflict would otherwise hide behind the CLI tools.
+R_SPECS=(r-base r-readxl r-stringr r-ggrepel bioconductor-deseq2
+         bioconductor-edger bioconductor-sva bioconductor-annotationdbi
+         bioconductor-org.hs.eg.db)
+printf "  spec: %s\n\n" "${R_SPECS[*]}"
+if "$SOLVER" create --dry-run -p "$TMP_PREFIX" \
+        -c conda-forge -c bioconda -y \
+        "${R_SPECS[@]}" \
+        > "${OUTDIR}/solve_r.log" 2>&1; then
+    pass "R/Bioconductor spec resolves"
+else
+    fail "R/Bioconductor spec does NOT resolve"
+    tail -12 "${OUTDIR}/solve_r.log" | sed 's/^/    /'
 fi
 
 section "Nextflow version guard"

@@ -183,9 +183,13 @@ aracra_write_versions() {
             cat("  R            ", as.character(getRversion()), "\n")
             if (requireNamespace("BiocManager", quietly=TRUE))
                 cat("  Bioconductor ", as.character(BiocManager::version()), "\n")
-            for (p in c("DRomics","DESeq2","edgeR","sva","rtracklayer","org.Hs.eg.db"))
-                if (requireNamespace(p, quietly=TRUE))
-                    cat(sprintf("  %-13s %s\n", p, as.character(packageVersion(p))))
+            for (p in c("DRomics","DESeq2","edgeR","sva","clusterProfiler",
+                        "ReactomePA","enrichplot","msigdbr","org.Hs.eg.db","GO.db",
+                        "AnnotationDbi","rtracklayer","ggplot2","dplyr","jsonlite")) {
+                v <- tryCatch(as.character(packageVersion(p)),
+                              error = function(e) "(not installed)")
+                cat(sprintf("  %-15s %s\n", p, v))
+            }
         ' 2>/dev/null
     } > "$out"
     echo "$out"

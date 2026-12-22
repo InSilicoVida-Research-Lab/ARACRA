@@ -11,7 +11,7 @@
 #        --outdir .
 # =============================================================================
 
-import csv, argparse, sys
+import csv, argparse, re, sys
 from pathlib import Path
 
 
@@ -23,7 +23,8 @@ def parse_manifest(manifest_path, outdir):
     map_path  = outdir / "probe_to_gene.tsv"
 
     probes = []
-    seen_names = set()
+    seen_names = {}          # sanitized name -> original name
+    n_sanitized = 0
 
     with open(manifest_path, newline='', encoding='utf-8-sig') as fh:
         reader = csv.DictReader(fh)
@@ -55,7 +56,9 @@ def parse_manifest(manifest_path, outdir):
             sys.exit(1)
 
         for row in reader:
-            name = row.get(col_probe_name, "").strip()
+            raw_name = row.get(col_probe_name, "").strip()
+            # STAR truncates FASTA headers at whitespace
+            name = re.sub(r"\s+", "_", raw_name)
             seq  = row.get(col_sequence, "").strip().upper()
             gene = row.get(col_gene, "").strip() if col_gene else ""
             ensg = row.get(col_ensembl, "").strip() if col_ensembl else ""
@@ -70,8 +73,14 @@ def parse_manifest(manifest_path, outdir):
                 continue
             # Handle duplicate probe names
             if name in seen_names:
+                if seen_names[name] != raw_name:
+                    print(f"  WARNING: Skipping {raw_name!r} — collides with "
+                          f"{seen_names[name]!r} after sanitizing to {name}",
+                          file=sys.stderr)
                 continue
-            seen_names.add(name)
+            seen_names[name] = raw_name
+            if name != raw_name:
+                n_sanitized += 1
 
             probes.append({
                 "probe_name": name,
@@ -84,6 +93,10 @@ def parse_manifest(manifest_path, outdir):
     if not probes:
         print("ERROR: No valid probes found in manifest", file=sys.stderr)
         sys.exit(1)
+
+    if n_sanitized:
+        print(f"  WARNING: Replaced whitespace with '_' in {n_sanitized} probe name(s)",
+              file=sys.stderr)
 
     # Write FASTA
     with open(fa_path, 'w') as fa:

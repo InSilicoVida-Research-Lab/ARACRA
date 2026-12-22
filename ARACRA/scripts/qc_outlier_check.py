@@ -2,8 +2,9 @@
 # =============================================================================
 #  Layer 1: Alignment QC outlier detection
 #  Reads STAR _Log.final.out or HISAT2 _align_summary.txt files,
-#  runs iterative Grubbs + IQR on mapping rates.
-#  Both tests must agree before a sample is flagged.
+#  runs iterative Grubbs + IQR. Both tests must agree, and only the bad-quality
+#  direction is flagged: low unique mapping, low total reads, high multimapping.
+#  Wells with < 1000 reads are always flagged.
 #  Writes outlier_flag.json for the Streamlit popup warning.
 #
 #  Usage: python3 qc_outlier_check.py --star_dir PATH --outdir PATH
@@ -31,6 +32,17 @@ GRUBBS = {
     30: 2.908, 35: 2.979, 40: 3.036, 50: 3.128, 60: 3.199,
     80: 3.305, 100: 3.383, 120: 3.428, 150: 3.520, 200: 3.607
 }
+
+
+# Wells below this many input reads are flagged regardless of distribution.
+NEAR_EMPTY_READS = 1000
+
+# (parsed key, bad direction, reason recorded in outlier_reasons)
+METRICS = [
+    ("pct_unique",  "low",  "low_unique_mapping"),
+    ("total_reads", "low",  "low_total_reads"),
+    ("pct_multi",   "high", "high_multimapping"),
+]
 
 
 def gcrit(n):
@@ -71,7 +83,7 @@ def parse_star_log(path):
         "total_reads":   r"Number of input reads\s*\|\s*(\d+)",
     }
     try:
-        txt = open(path).read()
+        txt = Path(path).read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         print(f"  WARNING: Cannot read {path}: {e}", file=sys.stderr)
         return None
@@ -93,7 +105,7 @@ def parse_star_log(path):
 def parse_hisat2_log(path):
     """Parse HISAT2 _align_summary.txt file."""
     try:
-        txt = open(path).read()
+        txt = Path(path).read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         print(f"  WARNING: Cannot read {path}: {e}", file=sys.stderr)
         return None
@@ -156,12 +168,14 @@ def iqr_test(vals, names):
     return flagged
 
 
-def grubbs_test_iterative(vals, names, max_iter=5):
+def grubbs_test_iterative(vals, names, max_iter=None):
     """
     Iterative bidirectional Grubbs test.
     Checks the most extreme value (min OR max) at each step.
     Removes flagged sample and re-tests until clean or max_iter reached.
     """
+    if max_iter is None:
+        max_iter = max(5, len(vals) // 5)
     remaining_vals = list(vals)
     remaining_names = list(names)
     flagged = []
@@ -241,51 +255,62 @@ def main(star_dir, outdir, aligner="star"):
         print(f"  WARNING: Skipped {len(skipped)} sample(s) with unparseable logs: "
               f"{', '.join(skipped)}", file=sys.stderr)
 
-    if len(samples) < 3:
-        (od / "outlier_flag.json").write_text(json.dumps({
-            "layer": "alignment", "status": "too_few_samples",
-            "aligner": aligner, "n_samples": len(samples),
-            "skipped": skipped, "samples": samples, "flagged": []
-        }, indent=2))
-        print(f"Only {len(samples)} parseable samples — need >=3 for outlier detection")
-        return
-
     names = [s["sample"] for s in samples]
     rates = [s["pct_unique"] for s in samples]
-    libs = [s.get("total_reads", 0) / 1e6 for s in samples]
-    mu = sum(rates) / len(rates)
+    mu = sum(rates) / len(rates) if rates else 0
     std_r = (math.sqrt(sum((r - mu) ** 2 for r in rates) / (len(rates) - 1))
              if len(rates) > 1 else 0)
 
-    # Run both tests
-    iq = iqr_test(rates, names)
-    gr = grubbs_test_iterative(rates, names)
-    iqs = {f["sample"] for f in iq}
-    grs = {f["sample"] for f in gr}
-    confirmed = iqs & grs  # BOTH tests must agree
+    # Run both tests per metric, keeping only the bad-quality direction
+    reasons = {n: [] for n in names}
+    iqr_hits, grubbs_hits = {}, {}      # sample -> details of first metric hit
+    for key, bad, reason in METRICS:
+        have = [s for s in samples if key in s]
+        vals = [s[key] for s in have]
+        nms = [s["sample"] for s in have]
+        iq = {f["sample"]: {**f, "metric": key}
+              for f in iqr_test(vals, nms) if f["direction"] == bad}
+        gr = {f["sample"]: {**f, "metric": key}
+              for f in grubbs_test_iterative(vals, nms) if f["direction"] == bad}
+        for n, f in iq.items():
+            iqr_hits.setdefault(n, f)
+        for n, f in gr.items():
+            grubbs_hits.setdefault(n, f)
+        for n in nms:
+            if n in iq and n in gr:     # BOTH tests must agree
+                reasons[n].append(reason)
+
+    for s in samples:
+        if s.get("total_reads", NEAR_EMPTY_READS) < NEAR_EMPTY_READS:
+            reasons[s["sample"]].append("near_empty_library")
 
     # Build per-sample report
     report = []
-    for s, r, lib in zip(names, rates, libs):
-        sd2 = next(x for x in samples if x["sample"] == s)
+    for s in samples:
+        n = s["sample"]
         report.append({
-            "sample":            s,
-            "pct_unique":        round(r, 2),
-            "total_reads_M":     round(lib, 2),
-            "pct_multi":         round(sd2.get("pct_multi", 0), 2),
-            "pct_too_short":     round(sd2.get("pct_too_short", 0), 2),
-            "iqr_flag":          s in iqs,
-            "grubbs_flag":       s in grs,
-            "confirmed_outlier": s in confirmed,
-            "iqr_details":       next((f for f in iq if f["sample"] == s), None),
-            "grubbs_details":    next((f for f in gr if f["sample"] == s), None),
+            "sample":            n,
+            "pct_unique":        round(s["pct_unique"], 2),
+            "total_reads_M":     round(s.get("total_reads", 0) / 1e6, 2),
+            "pct_multi":         round(s.get("pct_multi", 0), 2),
+            "pct_too_short":     round(s.get("pct_too_short", 0), 2),
+            "iqr_flag":          n in iqr_hits,
+            "grubbs_flag":       n in grubbs_hits,
+            "confirmed_outlier": bool(reasons[n]),
+            "outlier_reasons":   reasons[n],
+            "iqr_details":       iqr_hits.get(n),
+            "grubbs_details":    grubbs_hits.get(n),
         })
 
     flagged = [s["sample"] for s in report if s["confirmed_outlier"]]
+    if len(samples) < 3:
+        status = "too_few_samples"
+    else:
+        status = "outliers_found" if flagged else "all_pass"
     result = {
         "layer":        "alignment",
         "aligner":      aligner,
-        "status":       "outliers_found" if flagged else "all_pass",
+        "status":       status,
         "n_samples":    len(samples),
         "skipped":      skipped,
         "mean_mapping": round(mu, 2),
@@ -294,13 +319,15 @@ def main(star_dir, outdir, aligner="star"):
         "flagged":      flagged,
     }
     (od / "outlier_flag.json").write_text(json.dumps(result, indent=2))
+    if len(samples) < 3:
+        print(f"Only {len(samples)} parseable samples — need >=3 for outlier detection")
     print(f"Alignment QC: {len(samples)} samples, mean={mu:.1f}%, flagged={len(flagged)}")
     if skipped:
         print(f"  Skipped (unparseable): {', '.join(skipped)}")
     for s in report:
         if s["confirmed_outlier"]:
             print(f"  OUTLIER: {s['sample']}  {s['pct_unique']}%  "
-                  f"(IQR + Grubbs both agree)")
+                  f"({', '.join(s['outlier_reasons'])})")
     print(f"Report: {od}/outlier_flag.json")
 
 

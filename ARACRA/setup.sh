@@ -10,7 +10,8 @@
 #    - Index existence checks are content-based, not directory-based
 #    - FastQ Screen genomes fetched over HTTPS directly; conf generated locally
 #    - All module toggles derived from reference-file existence, never literals
-#    - nextflow.config emitted without top-level 'def' (strict-parser safe)
+#    - Machine config goes to nextflow.config.local, emitted without top-level
+#      'def' (strict-parser safe); the tracked nextflow.config is not touched
 #    - Reference verification gate before declaring success
 # =============================================================================
 set -euo pipefail
@@ -29,17 +30,28 @@ source "${PIPELINE_DIR}/lib/aracra_common.sh"
 # ── Parse flags ───────────────────────────────────────────────────────────────
 SKIP_INDEX=false
 SKIP_SCREEN=false
+FORCE_ARCH=false
 DB_DIR="${ARACRA_DB_DIR}"
 for arg in "$@"; do
     case "$arg" in
         --skip-index)    SKIP_INDEX=true ;;
         --skip-screen)   SKIP_SCREEN=true ;;
         --db-dir=*)      DB_DIR="${arg#*=}" ;;
+        --force-arch)    FORCE_ARCH=true ;;
         --help|-h)
-            echo "Usage: bash setup.sh [--skip-index] [--skip-screen] [--db-dir=PATH]"
+            echo "Usage: bash setup.sh [--skip-index] [--skip-screen] [--db-dir=PATH] [--force-arch]"
             exit 0 ;;
     esac
 done
+
+# ── Architecture guard ────────────────────────────────────────────────────────
+# Fail before downloading anything: several bioconda packages lack ARM64 builds.
+case "$(uname -m)" in
+    aarch64|arm64)
+        [ "$FORCE_ARCH" = true ] || fail "ARM64 is not supported on this branch. Use dgx_install_branch:
+    git clone -b dgx_install_branch https://github.com/InSilicoVida-Research-Lab/ARACRA.git
+  (or pass --force-arch to try anyway)" ;;
+esac
 
 echo -e "${BOLD}"
 echo "╔══════════════════════════════════════════════════════════╗"
@@ -54,12 +66,15 @@ CPU_CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 TOTAL_RAM_KB=$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
 TOTAL_RAM_GB=$(awk "BEGIN{printf \"%.1f\", ${TOTAL_RAM_KB}/1048576}")
 TOTAL_RAM_INT=$(awk "BEGIN{printf \"%d\", ${TOTAL_RAM_KB}/1048576}")
-DISK_FREE_GB=$(df -BG "${HOME}" 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || echo 0)
+# DB_DIR may not exist yet: measure its nearest existing parent.
+DISK_CHECK_DIR="${DB_DIR}"
+while [ ! -d "$DISK_CHECK_DIR" ]; do DISK_CHECK_DIR="$(dirname "$DISK_CHECK_DIR")"; done
+DISK_FREE_GB=$(df -P -BG "$DISK_CHECK_DIR" 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || echo 0)
 
 log "System discovery:"
 log "  CPUs       : ${CPU_CORES}"
 log "  RAM        : ${TOTAL_RAM_GB} GB"
-log "  Disk free  : ${DISK_FREE_GB} GB"
+log "  Disk free  : ${DISK_FREE_GB} GB (at ${DISK_CHECK_DIR})"
 log "  DB dir     : ${DB_DIR}"
 
 # ── Disk preflight ──
@@ -118,10 +133,18 @@ done
 if [ -z "$CONDA_BASE" ]; then
     log "No conda found — installing Miniforge3..."
     ARCH="$(uname -m)"
+    MF_TMP="$(mktemp -d)"
+    trap 'rm -rf "$MF_TMP"' EXIT
     curl -fsSL "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-${ARCH}.sh" \
-        -o /tmp/miniforge.sh
-    bash /tmp/miniforge.sh -b -p "${HOME}/miniforge3"
-    rm -f /tmp/miniforge.sh
+        -o "${MF_TMP}/miniforge.sh"
+    if [ -n "${ARACRA_MINIFORGE_SHA256:-}" ]; then
+        echo "${ARACRA_MINIFORGE_SHA256}  ${MF_TMP}/miniforge.sh" | sha256sum -c --status - \
+            || fail "Miniforge installer SHA256 does not match ARACRA_MINIFORGE_SHA256"
+        ok "Miniforge installer checksum verified"
+    fi
+    bash "${MF_TMP}/miniforge.sh" -b -p "${HOME}/miniforge3"
+    rm -rf "$MF_TMP"
+    trap - EXIT
     CONDA_BASE="${HOME}/miniforge3"
     ok "Miniforge3 installed"
 fi
@@ -185,11 +208,13 @@ ok "Bioinformatics tools installed"
 
 # ── Install Python packages ──
 log "Installing Python packages..."
-"${ENV_PATH}/bin/pip" install --quiet streamlit pandas openpyxl boto3 polars-lts-cpu
+"${ENV_PATH}/bin/pip" install --quiet streamlit pandas openpyxl xlrd boto3 polars-lts-cpu
 ok "Streamlit + pandas + MultiQC deps installed"
 
 # ── Install R packages ──
 log "Installing R + Bioconductor packages..."
+R_LOG="${PIPELINE_DIR}/setup_r_install.log"
+echo "ARACRA R package install — $(date)" > "$R_LOG"
 mamba install -p "$ENV_PATH" -c conda-forge -c bioconda -y -q \
     r-base \
     r-optparse \
@@ -203,8 +228,8 @@ mamba install -p "$ENV_PATH" -c conda-forge -c bioconda -y -q \
     bioconductor-edger \
     bioconductor-sva \
     bioconductor-org.hs.eg.db \
-    || warn "Some R packages failed via mamba — will try R fallback"
-ok "R packages (mamba)"
+    >> "$R_LOG" 2>&1 \
+    || warn "Some R packages failed via mamba — will try R fallback (see ${R_LOG})"
 
 log "Installing DRomics and remaining Bioconductor packages..."
 "${ENV_PATH}/bin/Rscript" -e '
@@ -221,9 +246,7 @@ miss <- c("DESeq2","edgeR","sva","org.Hs.eg.db","GO.db","KEGGREST","AnnotationDb
               "clusterProfiler","ReactomePA","enrichplot"), requireNamespace, quietly=TRUE)]
 if (length(miss)) BiocManager::install(miss, ask=FALSE, update=FALSE)
 if (!requireNamespace("msigdbr", quietly=TRUE)) install.packages("msigdbr", quiet=TRUE)
-cat("R packages OK\n")
-' 2>/dev/null || warn "DRomics/enrichment package install had issues — check manually"
-ok "R packages done"
+' >> "$R_LOG" 2>&1 || warn "DRomics/enrichment package install had errors (see ${R_LOG})"
 
 # ── rtracklayer (source patch for GCC 15 compatibility) ──
 # GCC 15 treats empty parentheses () as zero arguments (C23 behaviour).
@@ -233,7 +256,7 @@ log "Installing rtracklayer..."
 if "${ENV_PATH}/bin/Rscript" -e 'quit(status = !requireNamespace("rtracklayer", quietly=TRUE))' 2>/dev/null; then
     ok "rtracklayer already installed"
 elif "${ENV_PATH}/bin/Rscript" -e \
-        'BiocManager::install("rtracklayer", ask=FALSE, update=FALSE)' &>/dev/null \
+        'BiocManager::install("rtracklayer", ask=FALSE, update=FALSE)' >> "$R_LOG" 2>&1 \
      && "${ENV_PATH}/bin/Rscript" -e 'quit(status = !requireNamespace("rtracklayer", quietly=TRUE))' 2>/dev/null; then
     ok "rtracklayer installed (no patch needed)"
 else
@@ -276,6 +299,26 @@ else
     fi
     rm -rf "$RTRACKLAYER_TMP"
 fi
+
+# ── Verify R packages actually load ───────────────────────────────────────────
+# install.packages()/BiocManager only warn on failure, so exit codes prove nothing.
+log "Verifying R packages load..."
+r_unloadable() {  # package names -> prints those that fail to load
+    "${ENV_PATH}/bin/Rscript" -e '
+        for (p in commandArgs(TRUE)) {
+            ok <- tryCatch({
+                suppressPackageStartupMessages(library(p, character.only = TRUE))
+                TRUE
+            }, error = function(e) { message(p, ": ", conditionMessage(e)); FALSE })
+            if (!ok) cat(p, "")
+        }' "$@" 2>> "$R_LOG"
+}
+R_MISSING="$(r_unloadable DESeq2 DRomics edgeR sva optparse dplyr ggplot2 ggrepel jsonlite readxl stringr AnnotationDbi org.Hs.eg.db)" \
+    || fail "Rscript could not run the package check — see ${R_LOG}"
+[ -z "$R_MISSING" ] || fail "Required R package(s) missing: ${R_MISSING}— see ${R_LOG}"
+ok "Required R packages load"
+R_OPTIONAL="$(r_unloadable GO.db KEGGREST clusterProfiler ReactomePA enrichplot msigdbr)" || R_OPTIONAL="(check failed) "
+[ -z "$R_OPTIONAL" ] || warn "Optional R package(s) missing: ${R_OPTIONAL}— some plots/enrichment unavailable (see ${R_LOG})"
 
 # ── Record what actually got installed ────────────────────────────────────────
 # One plain-text file. Not a lockfile, nothing to learn, nothing extra to run —
@@ -473,6 +516,11 @@ fi
 
 # Housekeeping gene BED (Eisenberg & Levanon 2013, ~3800 genes from RSeQC)
 HK_BED="${ANN_DIR}/hg38_housekeeping.bed"
+# Earlier releases wrote a fallback with wrong coordinates; do not keep it.
+if [ -s "$HK_BED" ] && grep -q $'^chr19\t4399400\t4412854\tLDHA\t' "$HK_BED"; then
+    warn "Removing old fallback housekeeping BED (wrong coordinates)"
+    rm -f "$HK_BED"
+fi
 if [ ! -s "$HK_BED" ]; then
     log "Downloading RSeQC housekeeping gene BED (hg38)..."
     HK_OK=false
@@ -493,22 +541,24 @@ if [ ! -s "$HK_BED" ]; then
         fi
     fi
     if [ "$HK_OK" = false ]; then
-        warn "Download failed — creating minimal fallback (11 genes)"
+        warn "============================================================"
+        warn "FULL RSeQC housekeeping BED DOWNLOAD FAILED."
+        warn "Using a 10-gene fallback: strandedness and coverage QC are"
+        warn "less reliable. Delete ${HK_BED} and re-run setup.sh to retry."
+        warn "============================================================"
         rm -f "${HK_BED}.gz" "${HK_BED}"
         cat > "$HK_BED" << 'HKEOF'
-chr12	6534517	6538370	GAPDH	0	+
-chr7	5527151	5530601	ACTB	0	-
-chr15	44711477	44718877	B2M	0	+
-chr19	4399400	4412854	LDHA	0	+
-chr12	109535194	109539703	UBC	0	-
-chr1	228283854	228289247	RHOU	0	-
-chr1	11166590	11322564	MTOR	0	-
-chr7	44834066	44838200	PPIA	0	-
-chr11	65497657	65506516	RPLP0	0	+
-chr19	49457917	49459845	RPL18	0	-
-chr2	55082485	55083734	RTN4	0	+
+chr12	6534517	6538371	GAPDH	0	+
+chr7	5527148	5530601	ACTB	0	-
+chr15	44711487	44718877	B2M	0	+
+chr11	18394389	18408425	LDHA	0	+
+chr12	124911653	124917368	UBC	0	-
+chr12	120196699	120201211	RPLP0	0	-
+chr7	44795960	44803117	PPIA	0	+
+chrX	134460164	134500668	HPRT1	0	+
+chr6	170554301	170572859	TBP	0	+
+chr19	48615336	48619231	RPL18	0	-
 HKEOF
-        ok "Fallback housekeeping BED: ${HK_BED} (11 genes)"
     fi
 else
     ok "HK BED exists ($(wc -l < "$HK_BED") transcripts)"
@@ -659,9 +709,8 @@ RUN_HISAT2=$([ "$RECOMMENDED_ALIGNER" = "hisat2" ] && [ "$HAS_HISAT2" = "true" ]
 # ══════════════════════════════════════════════════════════════════════════════
 # 6. CREATE WORK DIRECTORIES
 # ══════════════════════════════════════════════════════════════════════════════
-WORK_DIR="${HOME}/aracra_star_work/work"
-OUT_DIR="${HOME}/aracra_star_work/results"
-LOG_PATH="${HOME}/aracra_star_work/pipeline.log"
+WORK_DIR="${ARACRA_WORK_ROOT}/work"
+OUT_DIR="${ARACRA_WORK_ROOT}/results"
 mkdir -p "$WORK_DIR" "$OUT_DIR"
 ok "Work directories created"
 
@@ -682,7 +731,7 @@ aracra_write_env "$PIPELINE_DIR" "$CONDA_BASE" "$ENV_PATH" "$DB_DIR" "setup.sh"
 ok ".env written"
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 8. WRITE nextflow.config (auto-tuned to system)
+# 8. WRITE nextflow.config.local (auto-tuned to system)
 # ══════════════════════════════════════════════════════════════════════════════
 # No top-level 'def' declarations: Nextflow's strict config parser (default
 # from 25.10 onward) rejects variable declarations mixed with config
@@ -693,9 +742,18 @@ ok ".env written"
 # conda spec, just with a space after the comma. Convert rather than keeping
 # two hand-maintained version strings that can drift apart.
 ARACRA_NEXTFLOW_SPEC_NF="$(echo "${ARACRA_NEXTFLOW_SPEC}" | sed 's/,/, /')"
-cat > "${PIPELINE_DIR}/nextflow.config" << NFEOF
+# Resource caps: heavy = min(34, 80% RAM) GB; final = min(8, cores) CPUs and
+# min(16, 50% RAM) GB. Floored at 1 GB.
+HEAVY_MEM=$(( TOTAL_RAM_INT * 80 / 100 ))
+HEAVY_MEM=$(( HEAVY_MEM > 34 ? 34 : (HEAVY_MEM < 1 ? 1 : HEAVY_MEM) ))
+FINAL_CPUS=$(( CPU_CORES > 8 ? 8 : CPU_CORES ))
+FINAL_MEM=$(( TOTAL_RAM_INT / 2 ))
+FINAL_MEM=$(( FINAL_MEM > 16 ? 16 : (FINAL_MEM < 1 ? 1 : FINAL_MEM) ))
+
+NF_LOCAL="${PIPELINE_DIR}/nextflow.config.local"
+cat > "$NF_LOCAL" << NFEOF
 /*
- * ARACRA-STAR Pipeline — nextflow.config
+ * ARACRA-STAR Pipeline — nextflow.config.local
  * Auto-generated by setup.sh on $(date)
  * System: ${TOTAL_RAM_GB} GB RAM | ${CPU_CORES} CPUs
  * Do not edit by hand — re-run setup.sh to regenerate.
@@ -718,6 +776,9 @@ params {
 
     outdir              = "results"
     max_memory          = "${TOTAL_RAM_INT} GB"
+    heavy_memory        = "${HEAVY_MEM} GB"
+    final_memory        = "${FINAL_MEM} GB"
+    final_cpus          = ${FINAL_CPUS}
     star_ram            = $(( TOTAL_RAM_INT * 600000000 ))
 
     // FASTQ source (null = download from SRA)
@@ -731,7 +792,7 @@ params {
     run_star                = ${RUN_STAR}
     run_hisat2              = ${RUN_HISAT2}
     run_samtools_stats      = true
-    run_strandedness        = ${HAS_BED}
+    run_strandedness        = ${HAS_HK}
     run_coverage_hk         = ${HAS_HK}
     run_coverage_full       = false
     run_read_distribution   = false
@@ -771,7 +832,7 @@ process {
     }
     withLabel: 'heavy' {
         cpus     = ${HEAVY_CORES}
-        memory   = params.max_memory
+        memory   = { params.heavy_memory }
         maxForks = ${STAR_PARALLEL}
     }
     withLabel: 'screen' {
@@ -780,8 +841,8 @@ process {
         maxForks = 1
     }
     withLabel: 'final' {
-        cpus   = ${CPU_CORES}
-        memory = params.max_memory
+        cpus   = { params.final_cpus }
+        memory = { params.final_memory }
     }
     withLabel: 'minimal' {
         cpus   = 1
@@ -801,18 +862,13 @@ manifest {
     nextflowVersion = '${ARACRA_NEXTFLOW_SPEC_NF}'
 }
 
-profiles {
-    standard { process.executor = 'local' }
-    slurm    { process.executor = 'slurm'; process.queue = 'batch' }
-}
-
 // overwrite = true — this pipeline is re-run into the same outdir constantly
 // (every GUI "Run" click reuses it), and without it Nextflow refuses to start
 // at all once a report file exists.
 report   { enabled = true; overwrite = true; file = "\${params.outdir}/pipeline_report.html" }
 timeline { enabled = true; overwrite = true; file = "\${params.outdir}/timeline.html" }
 NFEOF
-ok "nextflow.config written (tuned for ${CPU_CORES} cores, ${TOTAL_RAM_GB} GB RAM)"
+ok "${NF_LOCAL} written (tuned for ${CPU_CORES} cores, ${TOTAL_RAM_GB} GB RAM)"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 9. ENSURE scripts/ DIRECTORY
@@ -851,7 +907,9 @@ check_ref "RefSeq BED"     "$BED_FILE"                    no
 check_ref "refFlat"        "$REFFLAT"                     no
 check_ref "FastQ Screen conf" "$SCREEN_CONF"              no
 
-if [ "$RUN_STAR" = "false" ] && [ "$RUN_HISAT2" = "false" ]; then
+if [ "$SKIP_INDEX" = "true" ]; then
+    printf "  ○ %-20s skipped (--skip-index)\n" "ALIGNER"
+elif [ "$RUN_STAR" = "false" ] && [ "$RUN_HISAT2" = "false" ]; then
     REF_MISSING=$((REF_MISSING + 1))
     printf "  ✘ %-20s no usable aligner index\n" "ALIGNER"
 fi
@@ -889,7 +947,7 @@ echo "    Nextflow        : $("${ENV_PATH}/bin/nextflow" -version 2>&1 | grep -o
 echo ""
 echo "  Optional modules"
 echo "    FastQ Screen    : ${HAS_SCREEN}"
-echo "    Strandedness    : ${HAS_BED}"
+echo "    Strandedness    : ${HAS_HK}"
 echo "    Picard refFlat  : ${HAS_REFFLAT}"
 echo "    Salmon          : ${HAS_SALMON}"
 echo ""

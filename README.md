@@ -40,6 +40,7 @@ Raw reads (SRA or local FASTQ)
     ↓  [you review QC, decide which samples to keep]
     ↓  DESeq2         — differential expression analysis
     ↓  DRomics / BMD  — dose-response modelling & benchmark dose
+    ↓  Enrichment     — optional pathway over-representation on the DEGs
 ```
 
 It also supports **TempO-Seq** (BioSpyder targeted sequencing) alongside standard whole-transcriptome RNA-seq.
@@ -116,7 +117,7 @@ The setup script will:
 5. Build alignment indexes (STAR takes 30–45 min; HISAT2 index is downloaded pre-built)
 6. Build the Salmon index with genome decoys
 7. Install all required **R packages** including DESeq2, DRomics, edgeR, and pathway databases
-8. Apply light version constraints (see below) and write `.env` and `nextflow.config`
+8. Apply light version constraints (see below) and write `.env` and `nextflow.config.local`
 9. Write `aracra_versions.txt` — a record of what actually got installed
 
 **Expect this to take 1–3 hours** the first time, mostly waiting for downloads and index building.
@@ -136,6 +137,33 @@ bash setup.sh --db-dir=/mnt/bigdrive/databases
 # Combine flags
 bash setup.sh --skip-screen --db-dir=/mnt/bigdrive/databases
 ```
+
+#### Machine-local overrides
+
+`setup.sh` writes its machine-specific settings (reference paths, cores, memory)
+to `nextflow.config.local`, which `nextflow.config` includes before its
+`profiles` block. That keeps `-profile slurm` overrides (`star_shared_memory =
+false`, `heavy_memory = '64 GB'`) authoritative on clusters while leaving the
+tracked `nextflow.config` untouched. Re-running setup regenerates the file.
+
+#### Alternatives to `setup.sh`: conda file or Docker
+
+Both target x86-64 and neither includes reference genomes.
+
+```bash
+# Conda environment, from the repository root. DRomics needs a second step.
+mamba env create -f ARACRA/environment.yml
+conda run -n test_ARACRA Rscript -e \
+    'install.packages("DRomics", repos="https://cloud.r-project.org"); library(DRomics)'
+
+# Docker, from the repository root
+docker build -t aracra .
+docker run --rm -e ARACRA_BIND_ADDR=0.0.0.0 -p 127.0.0.1:8501:8501 \
+    -v /path/to/databases:/data/databases -v /path/to/work:/data/work aracra
+```
+
+Inside the container the app must listen on `0.0.0.0`. The `-p 127.0.0.1:...`
+mapping keeps it reachable from your own machine only. Keep that prefix.
 
 ### Step 4 — Verify the install
 
@@ -247,8 +275,8 @@ It works. WSL2 forwards ports to Windows automatically.
 Each time you want to use ARACRA (after the one-time setup is done):
 
 ```bash
-cd ~/Downloads/ARACRA
-bash run_app.sh
+cd ~/Downloads/ARACRA/ARACRA
+bash run_app.sh            # or: bash run_app.sh 8600  (another port)
 ```
 
 You'll see output like:
@@ -257,6 +285,14 @@ You'll see output like:
   You can now view your Streamlit app in your browser.
   Local URL: http://localhost:8501
 ```
+
+The app listens on `127.0.0.1` only, so other computers cannot reach it.
+
+> **⚠ Security warning:** `bash run_app.sh --lan` listens on every network
+> interface (`--bind ADDR` picks one). The app has **no authentication**: anyone
+> who can reach the port can run pipelines and read files. Use it only on a
+> trusted network. An SSH tunnel is safer for remote use:
+> `ssh -L 8501:localhost:8501 user@server`.
 
 Open that URL in your browser. Leave the terminal running in the background — the pipeline continues even if you close the browser tab.
 
@@ -361,7 +397,7 @@ At minimum, your file needs columns for:
 | Dose | Dose level (numeric, in µM or your units) |
 | Type | `treatment` or `control` |
 
-The app auto-detects common column names (e.g. `sample`, `chemical`, `conc`, `condition`) and maps them. A column-mapping interface appears so you can confirm or correct the mapping.
+Tab 1 saves your uploaded metadata file as-is (`.csv`, `.xls`, or `.xlsx`). After Phase 1 completes, click **➡ Continue to Analysis** to confirm column mapping, run Layer 2 PCA QC, and launch Phase 2 in the **DESeq2 / DRomics** tab.
 
 #### Aligner Selection
 
@@ -382,13 +418,15 @@ Toggle additional QC steps on or off:
 | Gene body coverage (housekeeping) | 5'→3' coverage uniformity on stable genes | Fast |
 | Gene body coverage (full) | Coverage across all genes | Moderate |
 | Picard RNA metrics | Ribosomal fraction, 5'/3' bias | Fast |
-| Salmon (alignment-based) | Transcript-level quantification | Moderate |
+| Salmon (aligned) | Transcript-level quantification with the inferred library type | Moderate |
 | Salmon (pseudoalignment) | Ultra-fast pseudo-mapping | Fast |
 
 #### Quantification
 
-- **featureCounts** — gene-level counts from BAM files; enabled by default
-- **Salmon (aligned)** — uses the BAM file for accurate transcript quantification
+- **featureCounts** — gene-level counts from BAM files; the default
+- **Salmon (aligned)** — runs alongside an alignment and quantifies the reads with Salmon, using the library type inferred from the BAM (it does not read the BAM itself)
+- **Salmon pseudomap** — needs no aligner; Salmon detects the library type (`-l A`) and counts are summed to genes with `tx2gene.csv`
+- **Both (fC + pseudo)** — runs featureCounts and Salmon pseudomapping
 - **Infer strandedness** — auto-detects library strandedness using RSeQC; recommended
 
 #### Run Controls
@@ -405,16 +443,20 @@ After Phase 1 completes, the app shows a **QC review panel** before any statisti
 The panel shows two layers of outlier detection:
 
 **Layer 1 — Alignment QC** (Grubbs test + IQR fences):
-- Flags samples with abnormally low mapping rates, too few reads, or excessive multi-mapping
-- A sample is only flagged if *both* the Grubbs test and IQR method agree
+- Flags only the bad direction: low unique mapping, low total reads, or high multi-mapping. A sample that maps better than its peers is not flagged.
+- Both the Grubbs test and the IQR method must agree on the same metric
+- Wells with fewer than 1,000 input reads are always flagged as near-empty
+- Many samples failing at similar values can mask each other from the Grubbs test, so read the table too
 
-**Layer 2 — Expression PCA**:
-- Runs PCA on the count matrix and flags samples that cluster far from their treatment group
+**Layer 2 — Expression PCA** (robust median and MAD):
+- Runs PCA on the count matrix and measures each sample's distance, on PC1 and PC2, from the median of its group. Groups are dose levels for dose-response data and conditions otherwise (**QC grouping mode**).
+- With two or more groups of at least 3 samples, a sample is flagged beyond the pooled median distance + 3 MAD. With one such group, each sample is compared with the others in it.
+- Groups with fewer than 3 samples are not tested, and the app lists them
 - A scatter plot shows PC1 vs PC2, with outliers marked
 
 Flagged samples are **pre-ticked for exclusion**, but you make the final call. Untick a sample to keep it. Tick a sample that wasn't auto-flagged if you want to remove it manually.
 
-Once you're happy with your selection, click **▶ Run Phase 2 (DESeq2 / DRomics)** to launch the statistical analysis.
+Once you're happy with your selection, click **➡ Continue to Analysis** to open the **DESeq2 / DRomics** tab, confirm your comparison and column mapping, run Layer 2 PCA QC, and launch Phase 2 analysis.
 
 ---
 
@@ -438,6 +480,10 @@ Dropdowns to select which treatment group to compare against which control. The 
 
 Click **▶ Run DESeq2** or **▶ Run DRomics** (or both). The analysis runs in a few minutes for typical datasets.
 
+#### Pathway Enrichment (ORA)
+
+Tick **Run Pathway Enrichment** to test the significant DESeq2 genes for over-represented gene sets. It needs DESeq2, and uses all tested genes as the background.
+
 ---
 
 ### 6.4 Parameters Tab
@@ -451,7 +497,19 @@ Fine-tune the statistical parameters before running your analysis. Sensible defa
 | FDR (strict) | 0.01 | Adjusted p-value cutoff for the "stringent" DEG list |
 | FDR (relaxed) | 0.05 | Adjusted p-value cutoff for the main DEG list |
 | log₂ fold-change threshold | 1.0 | Minimum fold-change magnitude (log₂ scale) for a gene to be called DE |
-| Read count threshold | 1,000,000 | Samples below this read count are flagged as low-quality |
+| Read count threshold | 1,000,000 | Minimum total reads per sample; TempO-Seq runs use 0 while this is left at the default |
+| CPM threshold (`cpm_thresh`) | 1.0 | Minimum counts per million for a gene to count as expressed |
+| Min proportion expressed (`min_prop`) | 0.75 | Share of a group's samples that must pass `cpm_thresh` |
+| Design mode (`deseq2_design_mode`) | auto | `auto` and `per_dose` fit one group per dose when there are several doses; `pooled` compares treatment with control |
+| QC grouping mode (`qc_mode`) | auto | `dromics` groups by dose, `deseq2` by condition, `auto` picks from the number of treated doses |
+
+#### Pathway Enrichment Parameters
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| Databases | GO BP, KEGG, Reactome, MSigDB Hallmark | GO MF, GO CC and MSigDB C2 are also available |
+| Adjusted p-value cutoff | 0.05 | Significance threshold for an enriched set |
+| q-value cutoff | 0.2 | Second false-discovery threshold |
 
 #### DRomics / BMD Parameters
 
@@ -459,11 +517,15 @@ Fine-tune the statistical parameters before running your analysis. Sensible defa
 |-----------|---------|---------|
 | FDR (gene selection) | 0.05 | Significance threshold for selecting dose-responsive genes |
 | Model selection criterion | AICc | Information criterion for choosing between dose-response models |
-| Transformation method | auto | Data transformation before fitting (auto, log, sqrt, none) |
+| Transformation method | auto | `auto`, `vst` or `rlog`; `auto` uses vst for 30 or more samples and rlog below that |
 | BMD z-factor | 1.0 | Number of standard deviations from baseline for BMD definition |
 | BMD x-factor | 10.0 | Percentage change from baseline for BMD definition (alternative) |
-| Bootstrap iterations | 1000 | Iterations for BMD confidence interval estimation |
-| Use MSigDB pathways | Yes | Include MSigDB hallmark/KEGG/GO pathway sets for tPOD calculation |
+| Bootstrap CIs | Off | Estimate BMD confidence intervals (BMDL, BMDU); slow |
+| Bootstrap iterations | 1000 | Iterations used when bootstrap is on |
+| Batch-adjust DRomics input (`batch_adjust_dromics`) | Off | Remove the batch effect (VST + limma) before fitting |
+| Use MSigDB (`use_msigdb`) | Yes | Add MSigDB Hallmark and C2 sets to the pathway tPOD (needs `msigdbr`) |
+| Include C2:CGP (`include_c2_cgp`) | No | Also add the chemical and genetic perturbation sets |
+| Pathway universe (`pathway_universe`) | measured | Pathway size used for coverage: `measured` (genes present in the input count matrix/panel) or the whole `genome` |
 
 #### NTP 2018 / EFSA Quality Filters
 
@@ -471,10 +533,12 @@ These filters clean up BMD estimates before calculating the tPOD:
 
 | Filter | Default | Purpose |
 |--------|---------|---------|
-| Remove BMDs > max dose | On | Removes BMDs that exceed the highest tested dose (extrapolation) |
+| Remove BMDs > max dose | On | Removes BMDs that exceed the highest tested dose |
 | Extrapolation factor | 10× | Flags BMDs more than 10× below the lowest tested dose |
-| BMDU/BMDL ratio | 40 | Removes genes with very wide confidence intervals (uncertain BMDs) |
+| Also remove extrapolated BMDs (`bmd_extrap_filter`) | Off | Off flags them and keeps them; on drops them, which raises low-end tPODs |
+| BMDU/BMDL ratio | 40 | Removes genes with very wide confidence intervals. **Only applies with Bootstrap CIs on** |
 | Min fold-change | 0.0 | Optional: remove genes with small effect sizes |
+| Min pathway coverage (`pathway_min_coverage`) | 20% | Adds a second, coverage-gated tPOD; the NTP 2018 tPOD is unchanged |
 
 ---
 
@@ -496,7 +560,7 @@ Once a run completes, the Results tab shows a history of all your analysis runs 
 - **Model quality panel** — median pseudo-R², signal-to-noise ratio, percentage of genes with R² > 0.5
 - **tPOD highlight box** — the transcriptomic point of departure with the driving pathway
 - **All tPOD methods table** — compares tPOD estimates from multiple calculation methods (NTP 2018, median, Q25, etc.)
-- **tPOD by gene set collection** — breakdown by KEGG, GO Biological Process, GO Molecular Function, Hallmarks
+- **tPOD by gene set collection** — breakdown by KEGG, GO Biological Process, Hallmark, and C2 (GO MF is part of DESeq2 ORA, not DRomics tPOD)
 - **Top 5 most sensitive pathways** — the pathways with the lowest median BMD
 - **Dose-response curves** — fitted curves for top responding genes
 - **BMD distribution** — histogram of all gene-level BMD estimates
@@ -525,7 +589,7 @@ SRR12345683,Control,0,control,1
 
 ### Column guide
 
-- **Sample_Name** — must match your SRR accession exactly (for SRA downloads), or the FASTQ filename without the `.fastq.gz` extension (for local files)
+- **Sample_Name** — letters, digits, `.`, `_` and `-` only (no spaces, no leading `-`). It must match your SRR accession exactly (for SRA downloads), or the FASTQ filename without the `.fastq.gz` extension (for local files)
 - **Treatment** — the chemical or treatment name. Identical strings = same group. Spaces are fine.
 - **Dose** — numeric. Use the same units throughout (µM is conventional). Controls should have dose = 0.
 - **Type** — `treatment` for treated samples, `control` for vehicle/untreated controls
@@ -560,12 +624,12 @@ Runs automatically without intervention:
 
 ### QC Review — Your Turn
 
-After Phase 1, the pipeline **pauses** and shows you the quality metrics. Two automated algorithms scan for outliers:
+After Phase 1, the pipeline **pauses** and shows you the quality metrics. Two layers look for outliers (rules in [section 6.2](#62-full-pipeline-tab)):
 
-- **Grubbs test** — detects statistical outliers in the mapping rate distribution
-- **IQR method** — flags samples outside 1.5× IQR from Q1/Q3
+- **Alignment QC** — Grubbs and IQR must agree on low unique mapping, low reads or high multi-mapping; wells under 1,000 reads are always flagged
+- **Expression PCA** — robust distance from the median of the sample's own dose or condition group
 
-A sample is only auto-flagged if **both** methods agree, reducing false positives. You see the PCA plot of all samples and a per-sample table. Pre-ticked samples are the auto-detected outliers.
+You see the PCA plot of all samples and a per-sample table. Pre-ticked samples are the auto-detected outliers.
 
 Review carefully:
 - Are the flagged samples genuinely bad, or just naturally variable?
@@ -615,7 +679,7 @@ All tools are installed automatically by `setup.sh`. Here's what each one does:
 | Tool | Purpose |
 |------|---------|
 | **featureCounts** (Subread) | Counts reads per gene from BAM files using GTF annotation |
-| **Salmon** | Transcript quantification; supports both alignment-based and pseudo-alignment modes |
+| **Salmon** | Transcript quantification from reads, either beside an alignment or on its own |
 
 ### Statistical Analysis (R)
 
@@ -643,47 +707,50 @@ All tools are installed automatically by `setup.sh`. Here's what each one does:
 
 ## 10. Output Files & Folders
 
-After a run, your output directory (`~/aracra_star_work/results` by default) contains:
+After a run, your output directory (`~/aracra_star_work/results` by default) contains the folders below. Each appears only if its step ran.
 
 ```
 results/
-├── fastp/              ← Per-sample trimming stats and HTML reports
-├── fastq_screen/       ← Contamination screening results
-├── star/ or hisat2/    ← Aligned BAM files
-├── samtools/           ← flagstat, idxstats per sample
-├── rseqc/              ← Gene body coverage, strandedness, read distribution
-├── picard/             ← RNA metrics
-├── qualimap/           ← BAM and RNA-seq QC
-├── featurecounts/      ← Raw count matrix (all samples)
-├── salmon/             ← Transcript-level quantification
+├── metadata/               ← Normalized metadata.csv and sample_ids.txt
+├── data/                   ← Downloaded SRA reads
+├── trimmed/                ← Trimmed FASTQs
+├── star/ or hisat2/        ← Aligned BAM files and alignment logs
 ├── qc/
-│   └── outlier/
-│       ├── outlier_flag.json     ← Machine-readable QC flags
-│       └── pca_qc_plot.png       ← PCA scatter for QC review
-├── multiqc_report.html           ← Interactive QC summary (open in browser)
-├── counts_matrix.csv             ← Gene × sample count matrix
+│   ├── fastp/              ← Per-sample trimming reports
+│   ├── fastq_screen/       ← Contamination screening
+│   ├── samtools/           ← flagstat, idxstats
+│   ├── strandedness/
+│   ├── genebody_coverage/  ← housekeeping/ and full/
+│   ├── read_distribution/
+│   ├── picard/
+│   ├── qualimap/           ← bamqc/ and rnaseq/
+│   └── outlier/            ← outlier_flag.json (Layer 1)
+├── featurecounts/          ← gene_counts.txt and its summary
+├── salmon/                 ← Salmon (aligned) output per sample
+├── salmon_pseudo/          ← Salmon pseudomap output per sample
+├── counts/                 ← gene_count_matrix.csv, sample_metadata.csv, Salmon and TempO-Seq matrices
+├── temposeq_ref/           ← TempO-Seq probe reference
+├── temposeq_aligned/       ← TempO-Seq alignments
+├── multiqc/
+│   └── multiqc_report.html ← Interactive QC summary (open in browser)
+├── pipeline_report.html
+├── timeline.html
 └── runs/
-    └── TreatmentName_vs_Control/
+    └── <run_name>/         ← e.g. TreatmentName_vs_Control_<date>_<time>_<id>
+        ├── nextflow_params.json, run.log, exit_code
+        ├── qc_results/     ← pca_outlier_flag.json, qc_summary.json, pca_qc_plot.png
         ├── deg_results/
-        │   ├── All_Results.csv               ← All genes with stats
-        │   ├── Custom_Filtered_DEGs.csv      ← Significant DEGs
-        │   ├── Upregulated_Genes.csv
-        │   ├── Downregulated_Genes.csv
-        │   ├── Final_PCA_Plot.png
-        │   ├── Volcano_Plot.png
-        │   └── analysis_summary.json
+        │   ├── All_Results.csv, Custom_Filtered_DEGs.csv
+        │   ├── Upregulated_Genes.csv, Downregulated_Genes.csv
+        │   ├── Final_PCA_Plot.png, Volcano_Plot.png
+        │   └── enrichment/ ← enrichment_<database>.csv, plots, enrichment_summary.json
         └── dromics_results/
-            ├── bmd_results.csv               ← Gene-level BMD estimates
-            ├── top50_sensitive_genes.csv
-            ├── dose_response_curves.png
-            ├── bmd_distribution.png
-            ├── pathway_sensitivity.png
-            ├── pathway_bmd_summary.csv       ← Pathway-level tPOD
-            ├── model_quality_metrics.csv
-            └── dromics_summary.json
+            ├── bmd_results.csv, top50_sensitive_genes.csv
+            ├── model_quality_metrics.csv, tpod_summary.json
+            └── dose_response_curves.png, bmd_distribution.png, pathway_sensitivity.png
 ```
 
-The **MultiQC report** (`multiqc_report.html`) is worth opening directly in your browser — it's an interactive dashboard with all QC metrics across all samples side by side. Use it to spot outliers, check alignment rates, and verify library quality before your manuscript.
+The **MultiQC report** (`multiqc/multiqc_report.html`) is worth opening directly in your browser — it's an interactive dashboard with all QC metrics across all samples side by side. Use it to spot outliers, check alignment rates, and verify library quality before your manuscript.
 
 ---
 
@@ -724,7 +791,7 @@ bash setup.sh
 Check the live log in the app, or read it directly:
 
 ```bash
-tail -100 ~/aracra_star_work/pipeline.log
+tail -100 ~/aracra_star_work/results/runs/<run_name>/run.log
 ```
 
 Common causes:
@@ -770,7 +837,7 @@ DRomics requires at least 3–4 dose levels (not counting the control) to fit do
 
 Also check:
 - **FDR threshold** in Parameters — try relaxing from 0.05 to 0.1
-- **Transformation method** — try `log` or `sqrt` instead of `auto` if your data has a skewed distribution
+- **Transformation method** — try `vst` or `rlog` explicitly instead of `auto`
 
 ---
 
@@ -823,7 +890,7 @@ Then uncheck "Resume" in the sidebar for the next run (it will redo everything f
 Nothing extra to install or run — this is handled in three places automatically.
 
 **Nextflow is bounded.** `main.nf` uses 24.x semantics, and `nextflow.config`
-declares `nextflowVersion = '>=24.04.0, <25.0.0'`. Nextflow checks this itself
+declares `nextflowVersion = '>=24.04, <25'`. Nextflow checks this itself
 and stops with a plain-English message before anything runs. No more "downgrade
 it yourself" note to remember.
 
@@ -938,12 +1005,12 @@ If that doesn't resolve it, run setup with `--skip-index` to at least get the re
 
 ### Getting more help
 
-- Check the live log first (`~/aracra_star_work/pipeline.log`) — it usually contains the exact error
+- Check the live log first (`results/runs/<run_name>/run.log`) — it usually contains the exact error
 - Use the **▶ Check Tools** button in the sidebar to confirm all tools are installed
 - For Nextflow-specific issues: the Nextflow log is at `.nextflow.log` in the ARACRA directory
 - For any issue, create a ticket in the Issues section of GitHub.
-- `main.nf` is written against **Nextflow 24.x**. `setup.sh` now pins this for you
-  (`nextflow=24.10`), so no manual downgrade is needed. If you are using a
+- `main.nf` is written against **Nextflow 24.x**. `setup.sh` now constrains this for you
+  (`nextflow>=24.04,<25`), so no manual downgrade is needed. If you are using a
   system Nextflow outside the conda env, check `nextflow -version` yourself.
 - For ARACRA on a DGX Spark (ARM64 Linux), use the `dgx_install_branch`.
 

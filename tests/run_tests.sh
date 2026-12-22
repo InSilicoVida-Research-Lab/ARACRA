@@ -2,7 +2,7 @@
 # =============================================================================
 #  run_tests.sh — ARACRA test entrypoint
 #
-#    bash tests/run_tests.sh            static + preflight   (~5 s, no install)
+#    bash tests/run_tests.sh            static + unit + preflight (seconds, no install)
 #    bash tests/run_tests.sh --solve    + conda solve dry-run (~2-5 min)
 #    bash tests/run_tests.sh --fixture  + end-to-end statistics (~5 min)
 #    bash tests/run_tests.sh --pathway  + pathway-level tPOD, real gene IDs (~1-2 min)
@@ -41,6 +41,27 @@ fi
 banner "1. Static checks"
 bash "${HERE}/01_static.sh" || RC=1
 
+banner "1b. Python unit tests"
+if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${HERE}" -p "test_*.py" -v; then
+    UNIT_RESULT="passed"
+else
+    UNIT_RESULT="FAILED"
+    RC=1
+fi
+
+banner "1c. Base-R unit tests"
+if command -v Rscript >/dev/null 2>&1; then
+    if Rscript "${HERE}/test_r_units.R"; then
+        R_UNIT_RESULT="passed"
+    else
+        R_UNIT_RESULT="FAILED"
+        RC=1
+    fi
+else
+    R_UNIT_RESULT="skipped (Rscript not installed)"
+    printf "  skip  Rscript not installed\n"
+fi
+
 banner "2. Preflight (this machine)"
 bash "${HERE}/02_preflight.sh" || RC=1
 
@@ -68,6 +89,8 @@ fi
 banner "Complexity"
 python3 "${HERE}/complexity_report.py" --repo "$ROOT"
 
+printf "  Python unit tests: %s (counts and skips under 1b above)\n" "$UNIT_RESULT"
+printf "  Base-R unit tests: %s\n" "$R_UNIT_RESULT"
 if [ "$RC" -eq 0 ]; then
     printf "\033[0;32m  All executed checks passed.\033[0m\n"
 else

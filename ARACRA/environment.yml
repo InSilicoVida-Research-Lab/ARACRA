@@ -1,0 +1,83 @@
+# ARACRA conda environment (declarative equivalent of setup.sh).
+#
+#   mamba env create -f ARACRA/environment.yml
+#
+# Version floors mirror lib/aracra_common.sh; change both together.
+#
+# SECOND STEP REQUIRED: DRomics is installed from CRAN, not from this file:
+#   conda run -n test_ARACRA Rscript -e \
+#     'install.packages("DRomics", repos="https://cloud.r-project.org"); library(DRomics)'
+#
+# Targets linux-64 (x86_64). On ARM64 use the dgx_install_branch.
+name: test_ARACRA
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.12
+
+  # Pipeline tools
+  - nextflow>=24.04,<25
+  - openjdk=17
+  - salmon>=1.10
+  - star>=2.7.10
+  - hisat2>=2.2.1
+  - bowtie2>=2.5
+  - samtools>=1.17
+  - fastp>=0.23
+  - subread>=2.0.3
+  - rseqc>=5.0
+  - multiqc>=1.19
+  - sra-tools>=3.0
+  - fastq-screen
+  - fastqc
+  - picard
+  - qualimap
+  - pigz
+
+  # Shell utilities used by setup.sh / run_app.sh / main.nf
+  - gawk
+  - curl
+  - wget
+  - lsof
+
+  # Python app
+  - streamlit
+  - pandas
+  - openpyxl
+  - xlrd>=2.0.1
+  - boto3
+  - pip
+  - pip:
+      - polars-lts-cpu
+
+  # R / Bioconductor
+  - r-base
+  - r-biocmanager
+  - r-optparse
+  - r-dplyr
+  - r-readxl
+  - r-ggplot2
+  - r-ggrepel
+  - r-stringr
+  - r-jsonlite
+  - r-msigdbr
+  - bioconductor-deseq2
+  - bioconductor-edger
+  - bioconductor-limma
+  - bioconductor-sva
+  - bioconductor-clusterprofiler
+  - bioconductor-reactomepa
+  - bioconductor-enrichplot
+  - bioconductor-org.hs.eg.db
+  - bioconductor-go.db
+  - bioconductor-annotationdbi
+  - bioconductor-keggrest
+  - bioconductor-rtracklayer
+
+  # Toolchain for compiling DRomics and any missing CRAN dependency
+  - c-compiler
+  - cxx-compiler
+  - fortran-compiler
+  - make

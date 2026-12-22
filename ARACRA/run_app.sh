@@ -2,6 +2,9 @@
 # =============================================================================
 #  ARACRA Pipeline — run_app.sh
 #  Launches the Streamlit app inside the ARACRA conda env.
+#
+#  Usage: bash run_app.sh [--lan | --bind ADDR] [PORT]
+#    Listens on 127.0.0.1 unless --lan, --bind or ARACRA_BIND_ADDR says otherwise.
 # =============================================================================
 set -euo pipefail
 
@@ -9,7 +12,38 @@ PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/aracra_common.sh
 source "${PIPELINE_DIR}/lib/aracra_common.sh"
 
-PORT="${1:-$ARACRA_DEFAULT_PORT}"
+usage() { echo "Usage: bash run_app.sh [--lan | --bind ADDR] [PORT]"; }
+
+BIND_ADDR="${ARACRA_BIND_ADDR:-127.0.0.1}"
+PORT="$ARACRA_DEFAULT_PORT"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --lan)     BIND_ADDR="0.0.0.0" ;;
+        --bind)
+            if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                echo "ERROR: --bind needs an address"; usage; exit 1
+            fi
+            BIND_ADDR="$2"; shift ;;
+        --bind=*)  BIND_ADDR="${1#*=}" ;;
+        --help|-h) usage; exit 0 ;;
+        *[!0-9]*|'') echo "ERROR: Unknown argument '$1'"; usage; exit 1 ;;
+        *)         PORT="$1" ;;
+    esac
+    shift
+done
+if [ -z "$BIND_ADDR" ]; then
+    echo "ERROR: bind address is empty"; usage; exit 1
+fi
+
+case "$BIND_ADDR" in
+    127.*|localhost|::1) ;;
+    *)
+        echo ""
+        echo "  ⚠  SECURITY WARNING: listening on ${BIND_ADDR}."
+        echo "     Streamlit has NO authentication. Anyone who can reach this port can"
+        echo "     run pipelines and read files. Use only on a trusted network."
+        ;;
+esac
 
 echo ""
 echo "╔══════════════════════════════════════════════════════════╗"
@@ -44,7 +78,7 @@ fi
 # Check streamlit
 if ! command -v streamlit &>/dev/null; then
     echo "  Installing streamlit..."
-    pip install streamlit pandas openpyxl --quiet
+    pip install streamlit pandas openpyxl xlrd --quiet
 fi
 
 # Write .env if missing. setup.sh is the normal author; this is a fallback that
@@ -69,11 +103,15 @@ for tool in nextflow STAR hisat2 samtools fastp featureCounts salmon qualimap mu
     fi
 done
 
-# Stop old instance
-OLD_PID=$(lsof -ti tcp:"${PORT}" 2>/dev/null || true)
-if [ -n "$OLD_PID" ]; then
-    echo "  Stopping old instance (PID ${OLD_PID})..."
-    kill "$OLD_PID" 2>/dev/null || true
+# Stop old instance. Only LISTEN sockets: a bare port match also returns the
+# PIDs of local clients (your browser) connected to the app.
+OLD_PIDS="$(lsof -tiTCP:"${PORT}" -sTCP:LISTEN 2>/dev/null || true)"
+if [ -n "$OLD_PIDS" ]; then
+    while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        echo "  Stopping old instance (PID ${pid})..."
+        kill "$pid" 2>/dev/null || true
+    done <<< "$OLD_PIDS"
     sleep 1
 fi
 
@@ -83,7 +121,7 @@ APP_LOG="${ARACRA_WORK_ROOT}/streamlit.log"
 nohup streamlit run "${PIPELINE_DIR}/aracra_star_app.py" \
     --server.port "$PORT" \
     --server.headless true \
-    --server.address 0.0.0.0 \
+    --server.address "$BIND_ADDR" \
     --server.fileWatcherType none \
     > "$APP_LOG" 2>&1 &
 
@@ -94,8 +132,16 @@ sleep 2
 echo "  ✔ App running (PID ${APP_PID})"
 echo ""
 echo "  Open browser:"
-echo "  ➤ http://localhost:${PORT}"
-echo "  ➤ http://$(hostname -I 2>/dev/null | awk '{print $1}' || echo 'your-ip'):${PORT}"
+case "$BIND_ADDR" in
+    0.0.0.0)
+        echo "  ➤ http://localhost:${PORT}"
+        LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+        echo "  ➤ http://${LAN_IP:-your-ip}:${PORT}"
+        ;;
+    127.0.0.1|localhost) echo "  ➤ http://localhost:${PORT}" ;;
+    *:*)                 echo "  ➤ http://[${BIND_ADDR}]:${PORT}" ;;
+    *)                   echo "  ➤ http://${BIND_ADDR}:${PORT}" ;;
+esac
 echo ""
 echo "  Stop: kill \$(cat ${PIPELINE_DIR}/.app.pid)"
 echo "  Log:  tail -f ${APP_LOG}"

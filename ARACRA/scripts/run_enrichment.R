@@ -62,13 +62,32 @@ databases <- databases[databases != ""]
 cat("Requested databases:", paste(databases, collapse = ", "), "\n\n")
 
 results_summary <- list()
+id_type <- NA_character_
+
+detect_id_type <- function(ids) {
+  ids <- trimws(as.character(ids))
+  ids <- ids[!is.na(ids) & nzchar(ids)]
+  if (length(ids) == 0) return("ENSEMBL")
+  if (mean(grepl("^ENSG", ids)) >= 0.5)    return("ENSEMBL")
+  if (mean(grepl("^[0-9]+$", ids)) >= 0.5) return("ENTREZID")
+  "SYMBOL"
+}
 
 finish <- function(status, reason = NULL, extra = list()) {
-  payload <- list(status = status, databases_requested = databases, results = results_summary)
+  payload <- list(
+    status              = status,
+    id_type             = id_type,
+    databases_requested = databases,
+    results             = results_summary
+  )
   if (!is.null(reason)) payload$reason <- reason
   payload <- c(payload, extra)
   write_json(payload, file.path(opt$outdir, "enrichment_summary.json"),
              pretty = TRUE, auto_unbox = TRUE)
+  tryCatch(
+    writeLines(capture.output(sessionInfo()), file.path(opt$outdir, "sessionInfo.txt")),
+    error = function(e) cat("Warning: failed to write sessionInfo.txt:", conditionMessage(e), "\n")
+  )
   cat("\n=== Pathway Enrichment:", status, "===\n")
   quit(status = 0)
 }
@@ -86,19 +105,34 @@ if (nrow(degs_df) == 0) {
 }
 bg_df <- read.csv(opt$all_results, stringsAsFactors = FALSE)
 
-deg_ensembl <- unique(degs_df$ensembl_id)
-bg_ensembl  <- unique(bg_df$ensembl_id)
-cat("DEGs:", length(deg_ensembl), "| Background universe:", length(bg_ensembl), "\n")
+deg_ids <- unique(trimws(as.character(degs_df$ensembl_id)))
+deg_ids <- deg_ids[!is.na(deg_ids) & nzchar(deg_ids)]
+bg_ids  <- unique(trimws(as.character(bg_df$ensembl_id)))
+bg_ids  <- bg_ids[!is.na(bg_ids) & nzchar(bg_ids)]
 
-# ENSEMBL -> ENTREZID (KEGG and Reactome index by Entrez, not Ensembl)
-deg_entrez <- tryCatch(
-  as.character(na.omit(unique(mapIds(org.Hs.eg.db, keys = deg_ensembl, column = "ENTREZID",
-                                      keytype = "ENSEMBL", multiVals = "first")))),
-  error = function(e) character(0))
-bg_entrez <- tryCatch(
-  as.character(na.omit(unique(mapIds(org.Hs.eg.db, keys = bg_ensembl, column = "ENTREZID",
-                                      keytype = "ENSEMBL", multiVals = "first")))),
-  error = function(e) character(0))
+id_type <- detect_id_type(if (length(deg_ids) > 0) deg_ids else bg_ids)
+msig_col <- switch(id_type,
+  ENSEMBL  = "ensembl_gene",
+  ENTREZID = "entrez_gene",
+  SYMBOL   = "gene_symbol"
+)
+cat("Detected gene ID type:", id_type, "(msigdbr column:", msig_col, ")\n")
+cat("DEGs:", length(deg_ids), "| Background universe:", length(bg_ids), "\n")
+
+# Map to ENTREZID for KEGG and Reactome
+if (id_type == "ENTREZID") {
+  deg_entrez <- deg_ids
+  bg_entrez  <- bg_ids
+} else {
+  deg_entrez <- tryCatch(
+    as.character(na.omit(unique(mapIds(org.Hs.eg.db, keys = deg_ids, column = "ENTREZID",
+                                        keytype = id_type, multiVals = "first")))),
+    error = function(e) { cat("Warning: DEG Entrez mapping failed:", conditionMessage(e), "\n"); character(0) })
+  bg_entrez <- tryCatch(
+    as.character(na.omit(unique(mapIds(org.Hs.eg.db, keys = bg_ids, column = "ENTREZID",
+                                        keytype = id_type, multiVals = "first")))),
+    error = function(e) { cat("Warning: background Entrez mapping failed:", conditionMessage(e), "\n"); character(0) })
+}
 cat("Entrez-mapped: ", length(deg_entrez), "DEGs /", length(bg_entrez), "background\n\n")
 
 if (!requireNamespace("clusterProfiler", quietly = TRUE)) {
@@ -145,37 +179,56 @@ save_result <- function(ego, tag, label) {
 
 # ── GO: Biological Process / Molecular Function / Cellular Component ───────
 for (ont in c("BP", "MF", "CC")) {
-  tag <- paste0("GO_", ont)
+  tag   <- paste0("GO_", ont)
+  label <- paste("GO", ont)
   if (!(tag %in% databases)) next
-  cat("Running GO", ont, "(Ashburner et al. 2000)...\n")
+  cat("Running", label, "(Ashburner et al. 2000)...\n")
+  err_msg <- NULL
   ego <- tryCatch(
-    enrichGO(gene = deg_ensembl, universe = bg_ensembl, OrgDb = org.Hs.eg.db,
-             keyType = "ENSEMBL", ont = ont, pAdjustMethod = "BH",
+    enrichGO(gene = deg_ids, universe = bg_ids, OrgDb = org.Hs.eg.db,
+             keyType = id_type, ont = ont, pAdjustMethod = "BH",
              pvalueCutoff = opt$padj_cutoff, qvalueCutoff = opt$qvalue_cutoff,
              minGSSize = opt$min_geneset, maxGSSize = opt$max_geneset,
-             readable = TRUE),
-    error = function(e) { cat("  GO", ont, "FAILED:", e$message, "\n"); NULL })
-  save_result(ego, tag, paste("GO", ont))
+             readable = (id_type != "SYMBOL")),
+    error = function(e) {
+      err_msg <<- conditionMessage(e)
+      cat(" ", label, "FAILED:", err_msg, "\n")
+      NULL
+    })
+  if (!is.null(err_msg)) {
+    results_summary[[tag]] <- list(ran = FALSE, reason = "error", error = err_msg, label = label)
+  } else {
+    save_result(ego, tag, label)
+  }
 }
 
 # ── KEGG ─────────────────────────────────────────────────────────────────────
 if ("KEGG" %in% databases) {
   if (length(deg_entrez) == 0) {
     cat("KEGG: no Entrez-mapped DEGs — skipping\n")
-    results_summary[["KEGG"]] <- list(ran = FALSE, reason = "no_entrez_ids")
+    results_summary[["KEGG"]] <- list(ran = FALSE, reason = "no_entrez_ids", label = "KEGG")
   } else {
     cat("Running KEGG (Kanehisa & Goto 2000) — needs internet access to the KEGG REST API...\n")
+    err_msg <- NULL
     ekegg <- tryCatch(
       enrichKEGG(gene = deg_entrez, universe = bg_entrez, organism = "hsa",
                  pAdjustMethod = "BH", pvalueCutoff = opt$padj_cutoff,
                  qvalueCutoff = opt$qvalue_cutoff,
                  minGSSize = opt$min_geneset, maxGSSize = opt$max_geneset),
-      error = function(e) { cat("  KEGG FAILED (likely no internet access):", e$message, "\n"); NULL })
-    if (!is.null(ekegg)) {
-      ekegg <- tryCatch(setReadable(ekegg, org.Hs.eg.db, keyType = "ENTREZID"),
-                         error = function(e) ekegg)
+      error = function(e) {
+        err_msg <<- conditionMessage(e)
+        cat("  KEGG FAILED (likely no internet access):", err_msg, "\n")
+        NULL
+      })
+    if (!is.null(err_msg)) {
+      results_summary[["KEGG"]] <- list(ran = FALSE, reason = "error", error = err_msg, label = "KEGG")
+    } else {
+      if (!is.null(ekegg)) {
+        ekegg <- tryCatch(setReadable(ekegg, org.Hs.eg.db, keyType = "ENTREZID"),
+                           error = function(e) ekegg)
+      }
+      save_result(ekegg, "KEGG", "KEGG")
     }
-    save_result(ekegg, "KEGG", "KEGG")
   }
 }
 
@@ -184,55 +237,95 @@ if ("REACTOME" %in% databases) {
   if (!requireNamespace("ReactomePA", quietly = TRUE)) {
     cat("ReactomePA not installed — skipping Reactome.\n")
     cat("  Install with: BiocManager::install(\"ReactomePA\")\n")
-    results_summary[["REACTOME"]] <- list(ran = FALSE, reason = "package_missing")
+    results_summary[["REACTOME"]] <- list(ran = FALSE, reason = "package_missing", label = "Reactome")
   } else if (length(deg_entrez) == 0) {
     cat("Reactome: no Entrez-mapped DEGs — skipping\n")
-    results_summary[["REACTOME"]] <- list(ran = FALSE, reason = "no_entrez_ids")
+    results_summary[["REACTOME"]] <- list(ran = FALSE, reason = "no_entrez_ids", label = "Reactome")
   } else {
     suppressPackageStartupMessages(library(ReactomePA))
     cat("Running Reactome (Fabregat et al. 2018; Yu & He 2016)...\n")
+    err_msg <- NULL
     ereact <- tryCatch(
       enrichPathway(gene = deg_entrez, universe = bg_entrez, organism = "human",
                      pAdjustMethod = "BH", pvalueCutoff = opt$padj_cutoff,
                      qvalueCutoff = opt$qvalue_cutoff,
                      minGSSize = opt$min_geneset, maxGSSize = opt$max_geneset,
                      readable = TRUE),
-      error = function(e) { cat("  Reactome FAILED:", e$message, "\n"); NULL })
-    save_result(ereact, "REACTOME", "Reactome")
+      error = function(e) {
+        err_msg <<- conditionMessage(e)
+        cat("  Reactome FAILED:", err_msg, "\n")
+        NULL
+      })
+    if (!is.null(err_msg)) {
+      results_summary[["REACTOME"]] <- list(ran = FALSE, reason = "error", error = err_msg, label = "Reactome")
+    } else {
+      save_result(ereact, "REACTOME", "Reactome")
+    }
   }
 }
 
 # ── MSigDB (Hallmark / C2) via msigdbr ────────────────────────────────────────
-run_msigdb <- function(category, tag, label) {
+run_msigdb <- function(collection, tag, label) {
   if (!requireNamespace("msigdbr", quietly = TRUE)) {
     cat(label, ": msigdbr not installed — skipping.\n")
     cat("  Install with: install.packages('msigdbr')\n")
-    results_summary[[tag]] <<- list(ran = FALSE, reason = "package_missing")
+    results_summary[[tag]] <<- list(ran = FALSE, reason = "package_missing", label = label)
     return(invisible(NULL))
   }
   cat("Running", label, "(Liberzon et al. 2015)...\n")
-  sets <- tryCatch(msigdbr::msigdbr(species = "Homo sapiens", category = category),
-                    error = function(e) { cat("  ", label, "gene sets FAILED to load:", e$message, "\n"); NULL })
-  if (is.null(sets)) {
-    results_summary[[tag]] <<- list(ran = FALSE, reason = "load_failed")
+  load_err <- NULL
+  sets <- tryCatch(
+    fetch_msigdbr_sets(collection = collection),
+    error = function(e) {
+      load_err <<- conditionMessage(e)
+      cat("  ", label, "gene sets FAILED to load:", load_err, "\n")
+      NULL
+    })
+  if (!is.null(load_err) || is.null(sets)) {
+    results_summary[[tag]] <<- list(
+      ran = FALSE, reason = "error",
+      error = if (!is.null(load_err)) load_err else "empty_gene_sets",
+      label = label
+    )
     return(invisible(NULL))
   }
-  t2g <- unique(as.data.frame(sets)[, c("gs_name", "ensembl_gene")])
+  if (!(msig_col %in% colnames(sets))) {
+    err_txt <- paste0("Column '", msig_col, "' not found in msigdbr output")
+    cat("  ", label, "FAILED:", err_txt, "\n")
+    results_summary[[tag]] <<- list(ran = FALSE, reason = "error", error = err_txt, label = label)
+    return(invisible(NULL))
+  }
+  t2g <- unique(data.frame(
+    gs_name = as.character(sets$gs_name),
+    gene    = as.character(sets[[msig_col]]),
+    stringsAsFactors = FALSE
+  ))
+  t2g <- t2g[!is.na(t2g$gene) & nzchar(t2g$gene), , drop = FALSE]
+
+  err_msg <- NULL
   em <- tryCatch(
-    enricher(gene = deg_ensembl, universe = bg_ensembl, TERM2GENE = t2g,
+    enricher(gene = deg_ids, universe = bg_ids, TERM2GENE = t2g,
              pAdjustMethod = "BH", pvalueCutoff = opt$padj_cutoff,
              qvalueCutoff = opt$qvalue_cutoff,
              minGSSize = opt$min_geneset, maxGSSize = opt$max_geneset),
-    error = function(e) { cat("  ", label, "FAILED:", e$message, "\n"); NULL })
-  save_result(em, tag, label)
+    error = function(e) {
+      err_msg <<- conditionMessage(e)
+      cat("  ", label, "FAILED:", err_msg, "\n")
+      NULL
+    })
+  if (!is.null(err_msg)) {
+    results_summary[[tag]] <<- list(ran = FALSE, reason = "error", error = err_msg, label = label)
+  } else {
+    save_result(em, tag, label)
+  }
 }
 if ("MSIGDB_H"  %in% databases) run_msigdb("H",  "MSIGDB_H",  "MSigDB Hallmark")
 if ("MSIGDB_C2" %in% databases) run_msigdb("C2", "MSIGDB_C2", "MSigDB C2 (curated)")
 
 finish("completed", extra = list(
-  n_degs        = length(deg_ensembl),
+  n_degs        = length(deg_ids),
   n_degs_entrez = length(deg_entrez),
-  n_background  = length(bg_ensembl),
+  n_background  = length(bg_ids),
   padj_cutoff   = opt$padj_cutoff,
   qvalue_cutoff = opt$qvalue_cutoff
 ))
