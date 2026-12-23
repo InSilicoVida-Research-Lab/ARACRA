@@ -203,9 +203,26 @@ cat("Confirming: DRomics input is RAW counts (", nrow(final_counts), "genes x",
 # Gene symbol mapping
 gene_ids     <- rownames(final_counts)
 gene_symbols <- resolve_gene_symbols(gene_ids, count_matrix = counts_mat)
-gene_map     <- data.frame(ensembl_id  = gene_ids,
-                            gene_symbol = gene_symbols,
-                            stringsAsFactors = FALSE)
+mapped_ens   <- gene_ids
+non_ensg_all <- !grepl("^ENSG", gene_ids)
+if (any(non_ensg_all) && requireNamespace("AnnotationDbi", quietly = TRUE) &&
+    requireNamespace("org.Hs.eg.db", quietly = TRUE)) {
+  sym_map_all <- tryCatch(
+    AnnotationDbi::mapIds(org.Hs.eg.db::org.Hs.eg.db,
+                          keys = unique(gene_ids[non_ensg_all]),
+                          column = "ENSEMBL", keytype = "SYMBOL", multiVals = "first"),
+    error = function(e) NULL
+  )
+  if (!is.null(sym_map_all)) {
+    hit_m <- sym_map_all[gene_ids[non_ensg_all]]
+    mapped_ens[non_ensg_all] <- ifelse(!is.na(hit_m) & nzchar(hit_m), as.character(hit_m), gene_ids[non_ensg_all])
+  }
+}
+gene_map     <- data.frame(ensembl_id        = gene_ids,
+                           mapped_ensembl_id = mapped_ens,
+                           gene_symbol       = gene_symbols,
+                           stringsAsFactors  = FALSE)
+write.csv(gene_map, file.path(opt$outdir, "tested_genes.csv"), row.names = FALSE)
 
 # ── DRomics ────────────────────────────────────────────────────────────────────
 # Verify sample ordering is consistent between counts and metadata
@@ -899,13 +916,15 @@ if (n_selected > 0) {
                 "| After quality filters:", n_efsa,
                 "| Median:", if (n_efsa > 0) round(bmd_summary$median_bmd, 4) else "NA", "uM\n")
 
-            # Attach quality flags onto filtered_bmd for bmd_results.csv (unique IDs preserved)
+            # Attach quality flags & mapped_ensembl_id onto filtered_bmd for bmd_results.csv (unique IDs preserved)
             q_idx <- match(filtered_bmd$id, valid$id)
             filtered_bmd$bmd_extrapolated <- ifelse(!is.na(q_idx), valid$bmd_extrapolated[q_idx], NA)
             filtered_bmd$BMDL             <- ifelse(!is.na(q_idx), valid$BMDL[q_idx], NA_real_)
             filtered_bmd$BMDU             <- ifelse(!is.na(q_idx), valid$BMDU[q_idx], NA_real_)
             filtered_bmd$BMDU_BMDL_ratio  <- ifelse(!is.na(q_idx), valid$BMDU_BMDL_ratio[q_idx], NA_real_)
             filtered_bmd$ratio_pass       <- ifelse(!is.na(q_idx), valid$ratio_pass[q_idx], FALSE)
+            gm_idx <- match(filtered_bmd$id, gene_map$ensembl_id)
+            filtered_bmd$mapped_ensembl_id <- ifelse(!is.na(gm_idx), gene_map$mapped_ensembl_id[gm_idx], as.character(filtered_bmd$id))
 
             write.csv(filtered_bmd, file.path(opt$outdir, "bmd_results.csv"), row.names = FALSE)
             write.csv(head(valid_efsa, 50), file.path(opt$outdir, "top50_sensitive_genes.csv"), row.names = FALSE)
@@ -1528,6 +1547,7 @@ write_json(list(
   total_genes_final      = nrow(final_counts),
   total_samples_final    = ncol(final_counts),
   dose_levels            = length(unique(dose_vec)),
+  tested_doses           = sort(unique(as.numeric(dose_vec))),
   genes_selected         = n_selected,
   models_fitted          = n_fitted,
   batch_corrected        = FALSE,

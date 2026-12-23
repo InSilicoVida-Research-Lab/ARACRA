@@ -20,9 +20,10 @@ RUN conda run --no-capture-output -n test_ARACRA Rscript -e \
 
 # Copy named files only, so a local .env or run output never enters the image.
 WORKDIR /opt/aracra
-COPY ARACRA/aracra_star_app.py ARACRA/app_helpers.py ARACRA/main.nf ARACRA/nextflow.config ARACRA/run_app.sh ARACRA/setup.sh ./
+COPY ARACRA/aracra_star_app.py ARACRA/app_helpers.py ARACRA/aop_helpers.py ARACRA/aop_ui.py ARACRA/main.nf ARACRA/nextflow.config ARACRA/run_app.sh ARACRA/setup.sh ./
 COPY ARACRA/lib ./lib
 COPY ARACRA/scripts ./scripts
+COPY ARACRA/aop_packs ./aop_packs
 
 ENV PATH=/opt/conda/envs/test_ARACRA/bin:$PATH \
     ARACRA_DB_DIR=/data/databases \

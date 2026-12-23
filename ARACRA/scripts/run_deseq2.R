@@ -26,6 +26,8 @@ option_list <- list(
   make_option("--read_thresh",     type = "integer",   default = 1000000L),
   make_option("--design_mode",     type = "character", default = "auto",
               help = "Design mode: auto, pooled, or per_dose"),
+  make_option("--shrink_lfc",      type = "logical",   default = FALSE,
+              help = "Optional display-only ashr LFC shrinkage (default: FALSE; NA if ashr absent)"),
   make_option("--exclude_samples", type = "character", default = NULL)
 )
 
@@ -205,6 +207,89 @@ if (use_batch_in_design) {
   final_meta$Batch <- droplevels(as.factor(final_meta$Batch))
 }
 
+# Optional display-only ashr shrinkage (never falls back to type='normal',
+# and always preserves unshrunk Wald 'stat' for downstream KE scoring).
+attach_shrunk_lfc <- function(dds_obj, res_obj, res_df, do_shrink = FALSE) {
+  res_df$shrunk_log2FC <- NA_real_
+  shrunk_ok <- FALSE
+  if (isTRUE(do_shrink)) {
+    if (requireNamespace("ashr", quietly = TRUE)) {
+      sh <- tryCatch(
+        as.data.frame(DESeq2::lfcShrink(dds_obj, res = res_obj, type = "ashr")),
+        error = function(e) {
+          warning("ashr lfcShrink failed: ", conditionMessage(e), " — leaving shrunk_log2FC as NA")
+          NULL
+        }
+      )
+      if (!is.null(sh) && "log2FoldChange" %in% colnames(sh)) {
+        m_idx <- match(res_df$ensembl_id, rownames(sh))
+        res_df$shrunk_log2FC <- ifelse(!is.na(m_idx), sh$log2FoldChange[m_idx], NA_real_)
+        shrunk_ok <- TRUE
+      }
+    } else {
+      warning("--shrink_lfc TRUE requested, but 'ashr' is not installed — leaving shrunk_log2FC as NA")
+    }
+  }
+  list(df = res_df, shrunk = shrunk_ok)
+}
+
+# Unified per-dose contrast writer (used by both per_dose and secondary pooled modes).
+# Emits existing Dose_DEG_*.csv (!is.na(padj)) AND Dose_Full_*.csv (!is.na(pvalue),
+# keeping independent-filtering padj=NA rows while dropping Cook's-outlier pvalue=NA rows),
+# plus structured dose_contrasts metadata with exact numeric doses.
+write_dose_contrasts <- function(dds_dose, final_meta, all_gene_symbols, outdir, shrink_lfc = FALSE) {
+  treated_coefs <- resultsNames(dds_dose)[grepl("^group_Treated", resultsNames(dds_dose))]
+  manifest <- list()
+  any_shrunk <- FALSE
+  n_ctrl <- sum(final_meta$condition == "Control")
+  for (comp in treated_coefs) {
+    res_c <- results(dds_dose, name = comp)
+    r_full <- as.data.frame(res_c)
+    r_full$ensembl_id  <- rownames(r_full)
+    r_full$gene_symbol <- all_gene_symbols[r_full$ensembl_id]
+    sh_out <- attach_shrunk_lfc(dds_dose, res_c, r_full, do_shrink = shrink_lfc)
+    r_full <- sh_out$df
+    if (isTRUE(sh_out$shrunk)) any_shrunk <- TRUE
+
+    # Full table retains independent-filtering rows (padj = NA, valid pvalue)
+    # and drops Cook's-outlier rows (pvalue = NA).
+    r_full <- r_full[!is.na(r_full$pvalue), , drop = FALSE]
+    r_deg  <- r_full[!is.na(r_full$padj), , drop = FALSE]
+
+    clean_name <- gsub("group_|_vs_Control", "", comp)
+    deg_file   <- paste0("Dose_DEG_", clean_name, ".csv")
+    full_file  <- paste0("Dose_Full_", clean_name, ".csv")
+    write.csv(r_deg,  file.path(outdir, deg_file),  row.names = FALSE)
+    write.csv(r_full, file.path(outdir, full_file), row.names = FALSE)
+
+    grp_rows <- final_meta[final_meta$group == clean_name, , drop = FALSE]
+    d_val <- if (nrow(grp_rows) > 0 && "Dose" %in% colnames(grp_rows)) {
+      suppressWarnings(as.numeric(as.character(grp_rows$Dose[1L])))
+    } else NA_real_
+    d_lbl <- if (!is.na(d_val)) paste0(d_val, " uM") else clean_name
+
+    manifest[[length(manifest) + 1L]] <- list(
+      contrast_id    = clean_name,
+      group          = clean_name,
+      dose           = d_val,
+      dose_label     = d_lbl,
+      file           = deg_file,
+      full_file      = full_file,
+      n_treated      = as.integer(nrow(grp_rows)),
+      n_control      = as.integer(n_ctrl),
+      n_genes_tested = as.integer(nrow(r_full))
+    )
+  }
+  if (length(manifest) > 1L) {
+    d_ord <- vapply(manifest, function(x) if (is.na(x$dose)) Inf else x$dose, numeric(1))
+    manifest <- manifest[order(d_ord)]
+  }
+  list(manifest = manifest, any_shrunk = any_shrunk)
+}
+
+dose_contrasts_manifest <- list()
+lfc_shrunk_flag <- FALSE
+
 if (use_per_dose_primary) {
   design_formula <- if (use_batch_in_design) ~ Batch + group else ~ group
   cat("DESeq2 design (multi-dose within-dose dispersion):", deparse(design_formula), "\n")
@@ -217,19 +302,14 @@ if (use_per_dose_primary) {
     stop("No treated group coefficients found in DESeq2 model resultsNames().")
   }
 
-  # Emit per-dose DEG CSVs from the single within-dose fit
-  cat("Writing per-dose DEG tables (", length(treated_coefs), "doses)...\n")
-  for (comp in treated_coefs) {
-    r             <- as.data.frame(results(dds_dose, name = comp))
-    r$ensembl_id  <- rownames(r)
-    r$gene_symbol <- all_gene_symbols[r$ensembl_id]
-    r             <- r[!is.na(r$padj), , drop = FALSE]
-    clean_name    <- gsub("group_|_vs_Control", "", comp)
-    write.csv(r, file.path(opt$outdir, paste0("Dose_DEG_", clean_name, ".csv")),
-              row.names = FALSE)
-  }
+  # Emit per-dose DEG + Full CSVs from the single within-dose fit
+  cat("Writing per-dose DEG + Full tables (", length(treated_coefs), "doses)...\n")
+  dc_out <- write_dose_contrasts(dds_dose, final_meta, all_gene_symbols, opt$outdir, shrink_lfc = opt$shrink_lfc)
+  dose_contrasts_manifest <- dc_out$manifest
+  if (isTRUE(dc_out$any_shrunk)) lfc_shrunk_flag <- TRUE
 
   # Primary All_Results.csv contrast: equal-weighted average of treated doses vs Control
+  dds_primary <- dds_dose
   res <- results(
     dds_dose,
     contrast   = list(treated_coefs),
@@ -241,14 +321,21 @@ if (use_per_dose_primary) {
   dds <- DESeqDataSetFromMatrix(countData = final_counts, colData = final_meta,
                                  design = design_formula)
   dds <- DESeq(dds)
+  dds_primary <- dds
   res <- results(dds, name = "condition_Treated_vs_Control")
 }
 
-res_df             <- as.data.frame(res)
-res_df$ensembl_id  <- rownames(res_df)
-res_df             <- res_df[!is.na(res_df$padj), , drop = FALSE]
-res_df$gene_symbol <- all_gene_symbols[res_df$ensembl_id]
-res_df             <- res_df[order(res_df$padj), , drop = FALSE]
+res_full_df             <- as.data.frame(res)
+res_full_df$ensembl_id  <- rownames(res_full_df)
+res_full_df$gene_symbol <- all_gene_symbols[res_full_df$ensembl_id]
+sh_prim                 <- attach_shrunk_lfc(dds_primary, res, res_full_df, do_shrink = opt$shrink_lfc)
+res_full_df             <- sh_prim$df
+if (isTRUE(sh_prim$shrunk)) lfc_shrunk_flag <- TRUE
+res_full_df             <- res_full_df[!is.na(res_full_df$pvalue), , drop = FALSE]
+res_full_df             <- res_full_df[order(is.na(res_full_df$padj), res_full_df$padj, res_full_df$pvalue), , drop = FALSE]
+
+res_df <- res_full_df[!is.na(res_full_df$padj), , drop = FALSE]
+res_df <- res_df[order(res_df$padj), , drop = FALSE]
 
 sig_df  <- res_df[res_df$padj < opt$fdr_relaxed & abs(res_df$log2FoldChange) > opt$log2fc, , drop = FALSE]
 up_df   <- sig_df[sig_df$log2FoldChange >  opt$log2fc, , drop = FALSE]
@@ -257,10 +344,11 @@ down_df <- sig_df[sig_df$log2FoldChange < -opt$log2fc, , drop = FALSE]
 cat("DEGs (FDR<", opt$fdr_relaxed, ", |log2FC|>", opt$log2fc, "):", nrow(sig_df), "\n")
 cat("Up:", nrow(up_df), "| Down:", nrow(down_df), "\n\n")
 
-write.csv(res_df,  file.path(opt$outdir, "All_Results.csv"),          row.names = FALSE)
-write.csv(sig_df,  file.path(opt$outdir, "Custom_Filtered_DEGs.csv"), row.names = FALSE)
-write.csv(up_df,   file.path(opt$outdir, "Upregulated_Genes.csv"),    row.names = FALSE)
-write.csv(down_df, file.path(opt$outdir, "Downregulated_Genes.csv"),  row.names = FALSE)
+write.csv(res_full_df, file.path(opt$outdir, "All_Results_Full.csv"),     row.names = FALSE)
+write.csv(res_df,      file.path(opt$outdir, "All_Results.csv"),          row.names = FALSE)
+write.csv(sig_df,      file.path(opt$outdir, "Custom_Filtered_DEGs.csv"), row.names = FALSE)
+write.csv(up_df,       file.path(opt$outdir, "Upregulated_Genes.csv"),    row.names = FALSE)
+write.csv(down_df,     file.path(opt$outdir, "Downregulated_Genes.csv"),  row.names = FALSE)
 
 # ── Volcano ───────────────────────────────────────────────────────────────────
 res_df$significance <- "Not significant"
@@ -300,15 +388,9 @@ if (!use_per_dose_primary && length(unique_doses) > 1) {
   dds_dose <- DESeqDataSetFromMatrix(final_counts, final_meta, dose_formula)
   dds_dose <- DESeq(dds_dose)
 
-  for (comp in resultsNames(dds_dose)[grepl("^group_Treated", resultsNames(dds_dose))]) {
-    r             <- as.data.frame(results(dds_dose, name = comp))
-    r$ensembl_id  <- rownames(r)
-    r$gene_symbol <- all_gene_symbols[r$ensembl_id]
-    r             <- r[!is.na(r$padj), , drop = FALSE]
-    clean_name    <- gsub("group_|_vs_Control", "", comp)
-    write.csv(r, file.path(opt$outdir, paste0("Dose_DEG_", clean_name, ".csv")),
-              row.names = FALSE)
-  }
+  dc_out <- write_dose_contrasts(dds_dose, final_meta, all_gene_symbols, opt$outdir, shrink_lfc = opt$shrink_lfc)
+  dose_contrasts_manifest <- dc_out$manifest
+  if (isTRUE(dc_out$any_shrunk)) lfc_shrunk_flag <- TRUE
 }
 
 # ── Summary JSON ──────────────────────────────────────────────────────────────
@@ -318,6 +400,9 @@ write_json(list(
   design_mode            = opt$design_mode,
   design_formula         = paste(deparse(design_formula), collapse = ""),
   total_genes            = nrow(res_df),
+  total_genes_full       = nrow(res_full_df),
+  lfc_shrunk             = lfc_shrunk_flag,
+  dose_contrasts         = dose_contrasts_manifest,
   sig_strict             = sum(res_df$padj < opt$fdr_strict & abs(res_df$log2FoldChange) > opt$log2fc, na.rm = TRUE),
   sig_relaxed            = nrow(sig_df),
   upregulated            = nrow(up_df),
@@ -329,7 +414,7 @@ write_json(list(
   batch_corrected_pca    = batch_corrected_pca,
   pca_outliers_flagged   = length(pca_result$outliers),
   doses_analyzed         = length(unique_doses)
-), file.path(opt$outdir, "analysis_summary.json"), pretty = TRUE, auto_unbox = TRUE)
+), file.path(opt$outdir, "analysis_summary.json"), pretty = TRUE, auto_unbox = TRUE, na = "null")
 
 writeLines(capture.output(sessionInfo()), file.path(opt$outdir, "sessionInfo.txt"))
 

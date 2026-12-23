@@ -1014,6 +1014,15 @@ If that doesn't resolve it, run setup with `--skip-index` to at least get the re
   system Nextflow outside the conda env, check `nextflow -version` yourself.
 - For ARACRA on a DGX Spark (ARM64 Linux), use the `dgx_install_branch`.
 
+### 6.6 AOP Explorer Tab (Generic Multi-Endpoint)
+
+ARACRA includes a zero-dependency, endpoint-agnostic **AOP Explorer** tab (`ARACRA/aop_ui.py`, `ARACRA/aop_helpers.py`, `ARACRA/scripts/aop_utils.R`, `ARACRA/scripts/run_aop.R`) for exploratory mechanistic interpretation across any toxicological AOP network:
+
+- **Input flexibility:** Works post-hoc on completed DESeq2 and DRomics runs — including when they live in separate `<run>` and `<run>_dromics` directories — or on standalone uploaded DE tables (CSV/TSV).
+- **MIT-clean AOP packs (`ARACRA/aop_packs/`):** Ships `dili_steatosis_cholestasis.aop.json` (hepatic steatosis & cholestasis) and `templates/t4gentox_demuynck2026_compat.aop.json` (genotoxicity structure adapted from Demuynck et al., *ALTEX* 2026, without KEGG pathway IDs). Users can also upload custom `.aop.json`, `.gmt`, or CSV/TSV packs (see `ARACRA/aop_packs/SCHEMA.md` and `ARACRA/scripts/build_aop_pack.R`).
+- **Statistical method:** Runs a single competitive VIF-adjusted OLS / `cameraPR` test (`rho = 0.01`, sensitivity p-values reported at `rho = 0` and `0.05`) on `!is.na(pvalue)` genes (retaining DESeq2 independent-filtering `padj = NA` rows, excluding Cook's-outlier `pvalue = NA` rows), gates assessability (`>= 5` genes and `>= 50%` coverage), summarizes branches via deduplicated union tests plus `k/n` active KEs, and evaluates direct disjoint KER dose-concordance and specificity margins against the pre-declared stress union without modifying ARACRA's headline NTP 2018 tPOD.
+- **Visuals & exploratory disclaimer:** Renders Graphviz DOT diagrams client-side (`st.graphviz_chart`, static SVG) plus R-generated PNG heatmaps and BMD forest plots. All outputs are **exploratory hypotheses** and do not establish causal KE occurrence or regulatory classification.
+
 ### Branches
 
 | Branch | Purpose |

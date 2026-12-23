@@ -6,6 +6,7 @@
 #    bash tests/run_tests.sh --solve    + conda solve dry-run (~2-5 min)
 #    bash tests/run_tests.sh --fixture  + end-to-end statistics (~5 min)
 #    bash tests/run_tests.sh --pathway  + pathway-level tPOD, real gene IDs (~1-2 min)
+#    bash tests/run_tests.sh --aop      + generic AOP engine fixture (seconds)
 #    bash tests/run_tests.sh --all      everything
 #    bash tests/run_tests.sh --complexity   report only
 #
@@ -19,15 +20,17 @@ ROOT="$(cd "${HERE}/.." && pwd)"
 RUN_SOLVE=false
 RUN_FIXTURE=false
 RUN_PATHWAY=false
+RUN_AOP=false
 ONLY_COMPLEXITY=false
 case "${1:-}" in
     --solve)      RUN_SOLVE=true ;;
     --fixture)    RUN_FIXTURE=true ;;
     --pathway)    RUN_PATHWAY=true ;;
-    --all)        RUN_SOLVE=true; RUN_FIXTURE=true; RUN_PATHWAY=true ;;
+    --aop)        RUN_AOP=true ;;
+    --all)        RUN_SOLVE=true; RUN_FIXTURE=true; RUN_PATHWAY=true; RUN_AOP=true ;;
     --complexity) ONLY_COMPLEXITY=true ;;
     "")           ;;
-    *) echo "unknown option: $1"; sed -n '4,11p' "$0"; exit 2 ;;
+    *) echo "unknown option: $1"; sed -n '4,12p' "$0"; exit 2 ;;
 esac
 
 RC=0
@@ -84,6 +87,13 @@ if [ "$RUN_PATHWAY" = true ]; then
     bash "${HERE}/05_pathway_fixture.sh" || RC=1
 else
     printf "\033[1;33m  skipped: pathway-level tPOD\033[0m  (add --pathway)\n"
+fi
+
+if [ "$RUN_AOP" = true ]; then
+    banner "6. Generic AOP Engine fixture"
+    bash "${HERE}/06_aop_fixture.sh" || RC=1
+else
+    printf "\n\033[1;33m  skipped: generic AOP fixture\033[0m  (add --aop)\n"
 fi
 
 banner "Complexity"

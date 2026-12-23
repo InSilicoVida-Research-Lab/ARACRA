@@ -22,6 +22,7 @@ from app_helpers import (
     match_sample_columns, sanitize_run_name, subset_for_comparison,
     validate_sample_id, verify_pid_is_nextflow,
 )
+from aop_ui import render_aop_explorer_tab, render_inline_aop_card
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Configuration & Environment
@@ -1312,6 +1313,8 @@ def display_results(run_dir: Path, key_prefix: str = "results", dr_run_dir: Path
     else:
         st.info("No DRomics results in this run.")
 
+    render_inline_aop_card(run_dir)
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  PAGE CONFIG + CSS
@@ -1649,8 +1652,9 @@ with st.sidebar:
 #  TABS
 # ═════════════════════════════════════════════════════════════════════════════
 
-tab_full, tab_analysis, tab_params, tab_results = st.tabs([
+tab_full, tab_analysis, tab_params, tab_results, tab_aop = st.tabs([
     "\U0001f680 Full Pipeline", "\U0001f52c DESeq2 / DRomics", "\u2699 Parameters", "\U0001f4ca Results",
+    "\U0001f578\ufe0f AOP Explorer",
 ])
 
 
@@ -3494,6 +3498,14 @@ with tab_results:
             display_results(selected_run["path"])
         else:
             st.info(f"Found {len(runs)} run(s). Select one and click **Load** to view.")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TAB 5: AOP EXPLORER (Generic Multi-Endpoint)
+# ═════════════════════════════════════════════════════════════════════════════
+
+with tab_aop:
+    render_aop_explorer_tab(outdir, PIPELINE_DIR, _process_env, list_runs(outdir))
 
 
 # ═════════════════════════════════════════════════════════════════════════════

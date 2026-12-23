@@ -29,6 +29,7 @@ SCRIPTS = APP / "scripts"
 sys.path[:0] = [str(APP), str(SCRIPTS)]
 
 import app_helpers  # noqa: E402
+import aop_helpers  # noqa: E402
 import parse_metadata  # noqa: E402
 import qc_outlier_check  # noqa: E402
 
@@ -441,6 +442,243 @@ class StrandednessTests(TempDirCase):
         proc = self.infer("SE", "Traceback: something broke\n")
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("RESULT", proc.stdout)
+
+
+# ── aop_helpers.py ───────────────────────────────────────────────────────────
+class AopHelpersTests(unittest.TestCase):
+    def test_bundled_packs_list_and_validate(self):
+        packs = aop_helpers.list_aop_packs(APP / "aop_packs")
+        ids = {p["pack_id"] for p in packs}
+        self.assertIn("dili_steatosis_cholestasis", ids)
+        self.assertIn("t4gentox_demuynck2026_compat", ids)
+        for p in packs:
+            data = json.loads(p["path"].read_text(encoding="utf-8"))
+            ok, errs, _, topo = aop_helpers.validate_aop_pack(data)
+            self.assertTrue(ok, f"{p['pack_id']} failed: {errs}")
+            self.assertEqual(data["genes_sha256"], aop_helpers.compute_pack_genes_sha256(data))
+            self.assertTrue(topo)
+
+    def test_validate_rejects_cycle_and_missing_edge_target(self):
+        cyclic = {
+            "schema_version": "1.0", "pack_id": "cyc", "title": "Cycle",
+            "endpoint_category": "Test",
+            "branches": [{"id": "B1", "label": "B1"}],
+            "nodes": [
+                {"id": "A", "label": "A", "node_type": "MIE", "branch_id": "B1",
+                 "layer_role": "specific_mechanism", "transcriptomic_measurable": False, "genes": []},
+                {"id": "B", "label": "B", "node_type": "KE", "branch_id": "B1",
+                 "layer_role": "specific_mechanism", "transcriptomic_measurable": False, "genes": []},
+            ],
+            "edges": [
+                {"source": "A", "target": "B", "relationship": "leads_to"},
+                {"source": "B", "target": "A", "relationship": "leads_to"},
+            ],
+        }
+        ok, errs, _, _ = aop_helpers.validate_aop_pack(cyclic)
+        self.assertFalse(ok)
+        self.assertTrue(any("cycle" in e.lower() for e in errs))
+
+        bad_edge = dict(cyclic, edges=[{"source": "A", "target": "MISSING", "relationship": "leads_to"}])
+        ok2, errs2, _, _ = aop_helpers.validate_aop_pack(bad_edge)
+        self.assertFalse(ok2)
+        self.assertTrue(any("MISSING" in e for e in errs2))
+
+        # H5: malformed branches, None/empty pack_id, and missing branch label must fail cleanly
+        bad_meta = {
+            "schema_version": "1.0", "pack_id": None, "title": "T", "endpoint_category": "C",
+            "branches": ["B1"], "nodes": [], "edges": [],
+        }
+        ok3, errs3, _, _ = aop_helpers.validate_aop_pack(bad_meta)
+        self.assertFalse(ok3)
+        self.assertTrue(any("pack_id" in e for e in errs3))
+        self.assertTrue(any("object" in e.lower() for e in errs3))
+
+        no_lbl = dict(cyclic, edges=[], branches=[{"id": "B1"}])
+        ok4, errs4, _, _ = aop_helpers.validate_aop_pack(no_lbl)
+        self.assertFalse(ok4)
+        self.assertTrue(any("label" in e.lower() for e in errs4))
+
+    def test_parse_gmt_and_gene_table_packs(self):
+        gmt = "SET_ALPHA\tdesc\tTP53\tCDKN1A\tMDM2\tBAX\tBBC3\n"
+        pk = aop_helpers.parse_gmt_to_pack(gmt, pack_id="gmt_test", title="GMT Test")
+        ok, errs, _, _ = aop_helpers.validate_aop_pack(pk)
+        self.assertTrue(ok, errs)
+        self.assertEqual(pk["nodes"][0]["binding_type"], "membership")
+
+        tsv = "node_id\tgene_symbol\tbranch_id\tweight\nFXR\tNR0B2\tCHOL\t1\nFXR\tFGF19\tCHOL\t1\nFXR\tCYP7A1\tCHOL\t-1\nFXR\tCYP8B1\tCHOL\t-1\nFXR\tSLC10A1\tCHOL\t-1\n"
+        pk2 = aop_helpers.parse_gene_table_to_pack(tsv, pack_id="tbl_test")
+        ok2, errs2, _, _ = aop_helpers.validate_aop_pack(pk2)
+        self.assertTrue(ok2, errs2)
+        self.assertEqual(pk2["nodes"][0]["binding_type"], "regulon")
+
+        # M4: colliding sanitized node IDs + positive non-unit weights preserved as response_signature
+        tsv_m4 = (
+            "node_id\tgene_symbol\tweight\n"
+            "DNA Repair (BER)\tOGG1\t2.4\n"
+            "DNA Repair [BER]\tAPEX1\t1.5\n"
+        )
+        pk3 = aop_helpers.parse_gene_table_to_pack(tsv_m4, pack_id="m4_test")
+        ok3, errs3, _, _ = aop_helpers.validate_aop_pack(pk3)
+        self.assertTrue(ok3, errs3)
+        self.assertEqual(len({n["id"] for n in pk3["nodes"]}), 2)
+        self.assertEqual(pk3["nodes"][0]["binding_type"], "response_signature")
+
+        # M4: safe_pack_dirname avoids 32-char prefix collisions
+        d1 = aop_helpers.safe_pack_dirname("a" * 40 + "_variant_alpha")
+        d2 = aop_helpers.safe_pack_dirname("a" * 40 + "_variant_beta")
+        self.assertNotEqual(d1, d2)
+        self.assertLessEqual(len(d1), 64)
+
+    def test_build_aop_dot_escapes_and_colors(self):
+        pk = {
+            "schema_version": "1.0", "pack_id": "d", "title": "D", "endpoint_category": "T",
+            "branches": [{"id": "B1", "label": 'Branch "1"', "color": "#2563eb"}],
+            "nodes": [
+                {"id": "M1", "label": 'Direct "Binding"', "node_type": "MIE", "branch_id": "B1",
+                 "layer_role": "specific_mechanism", "transcriptomic_measurable": False, "genes": []},
+                {"id": "K1", "label": "KE One", "node_type": "KE", "branch_id": "B1",
+                 "layer_role": "specific_mechanism", "transcriptomic_measurable": True, "binding_type": "membership",
+                 "genes": [{"gene_symbol": f"G{i}"} for i in range(6)]},
+                {"id": "K2", "label": "KE Two", "node_type": "KE", "branch_id": "B1",
+                 "layer_role": "specific_mechanism", "transcriptomic_measurable": True, "binding_type": "membership",
+                 "genes": [{"gene_symbol": f"H{i}"} for i in range(6)]},
+            ],
+            "edges": [
+                {"source": "M1", "target": "K1", "relationship": "leads_to"},
+                {"source": "K1", "target": "K2", "relationship": "leads_to"},
+            ],
+        }
+        dot = aop_helpers.build_aop_dot(
+            pk,
+            ke_activity_rows=[
+                {"contrast_id": "C1", "node_id": "K1", "assessable": True, "delta": 2.4, "padj": 0.001},
+                {"contrast_id": "C1", "node_id": "K2", "assessable": True, "delta": -1.2, "padj": 0.2},
+            ],
+            ker_rows=[{"source": "K1", "target": "K2", "status": "concordant", "delta_log10": 0.4}],
+            selected_contrast="C1",
+            color_mode="activity",
+        )
+        self.assertIn('Branch \\"1\\"', dot)
+        self.assertIn("dashed", dot)
+        self.assertIn("concordant", dot)
+        self.assertIn("#15803d", dot)
+
+        # H1: float('nan') never renders literal 'nan', and bmd mode never falls through to activity
+        dot_bmd_empty = aop_helpers.build_aop_dot(
+            pk,
+            ke_activity_rows=[
+                {"contrast_id": "C1", "node_id": "K1", "assessable": True, "delta": 2.4, "padj": float("nan")},
+            ],
+            ke_bmd_rows=[],
+            ker_rows=[{"source": "K1", "target": "K2", "status": "concordant", "delta_log10": float("nan")}],
+            selected_contrast="C1",
+            color_mode="bmd",
+        )
+        self.assertNotIn("nan", dot_bmd_empty.lower())
+        self.assertIn("(no BMD data)", dot_bmd_empty)
+        self.assertNotIn("Δ=+2.40", dot_bmd_empty)
+
+        dot_act_nan = aop_helpers.build_aop_dot(
+            pk,
+            ke_activity_rows=[
+                {"contrast_id": "C1", "node_id": "K1", "assessable": True, "delta": 2.4, "padj": float("nan")},
+            ],
+            selected_contrast="C1",
+            color_mode="activity",
+        )
+        self.assertNotIn("padj=nan", dot_act_nan.lower())
+
+    def test_pair_deg_and_dromics_runs(self):
+        runs = [
+            {"name": "BPA_vs_Control_20261223_101502_4a9f", "has_deg": True, "has_dromics": False},
+            {"name": "BPA_vs_Control_20261223_101844_c71b_dromics", "has_deg": False, "has_dromics": True},
+            {"name": "BPS_both", "has_deg": True, "has_dromics": True},
+        ]
+        deg, dr, sug = aop_helpers.pair_deg_and_dromics_runs(runs)
+        self.assertEqual(len(deg), 2)
+        self.assertEqual(len(dr), 2)
+        self.assertEqual(
+            sug["BPA_vs_Control_20261223_101502_4a9f"],
+            "BPA_vs_Control_20261223_101844_c71b_dromics",
+        )
+        self.assertEqual(sug["BPS_both"], "BPS_both")
+
+    def test_null_gene_symbol_edges_and_cache_mismatch(self):
+        base = {
+            "schema_version": "1.0",
+            "pack_id": "t_guards",
+            "title": "Guards",
+            "endpoint_category": "Test",
+            "branches": [{"id": "B1", "label": "Branch 1"}],
+            "nodes": [
+                {
+                    "id": "K1", "label": "KE 1", "node_type": "KE", "branch_id": "B1",
+                    "layer_role": "specific_mechanism", "transcriptomic_measurable": True,
+                    "binding_type": "membership",
+                    "genes": [{"gene_symbol": None}, {"gene_symbol": "TP53"}],
+                },
+                {
+                    "id": "K2", "label": "KE 2", "node_type": "KE", "branch_id": "B1",
+                    "layer_role": "specific_mechanism", "transcriptomic_measurable": True,
+                    "binding_type": "membership",
+                    "genes": [{"gene_symbol": 123}],
+                },
+            ],
+            "edges": None,
+        }
+        # New-M3: null / non-string gene_symbol rejected; hash ignores non-string entries
+        ok, errs, _, _ = aop_helpers.validate_aop_pack(base)
+        self.assertFalse(ok)
+        self.assertTrue(any("missing 'gene_symbol'" in e for e in errs), errs)
+        self.assertTrue(any("'edges' must be a list" in e for e in errs), errs)
+
+        pk_only_tp53 = dict(base, nodes=[
+            dict(base["nodes"][0], genes=[{"gene_symbol": "TP53"}]),
+            dict(base["nodes"][1], genes=[]),
+        ], edges=[])
+        self.assertEqual(
+            aop_helpers.compute_pack_genes_sha256(base),
+            aop_helpers.compute_pack_genes_sha256(pk_only_tp53),
+        )
+
+        # New-L2: edges={} rejected; relationship=null treated as leads_to for cycle detection
+        pk_bad_edges = dict(pk_only_tp53, edges={})
+        ok_e, errs_e, _, _ = aop_helpers.validate_aop_pack(pk_bad_edges)
+        self.assertFalse(ok_e)
+        self.assertTrue(any("'edges' must be a list" in e for e in errs_e), errs_e)
+
+        pk_cycle = dict(pk_only_tp53, nodes=[
+            dict(pk_only_tp53["nodes"][0], genes=[{"gene_symbol": f"G{i}"} for i in range(5)]),
+            dict(pk_only_tp53["nodes"][1], genes=[{"gene_symbol": f"H{i}"} for i in range(5)]),
+        ], edges=[
+            {"source": "K1", "target": "K2", "relationship": None},
+            {"source": "K2", "target": "K1", "relationship": "leads_to"},
+        ])
+        ok_c, errs_c, _, _ = aop_helpers.validate_aop_pack(pk_cycle)
+        self.assertFalse(ok_c)
+        self.assertTrue(any("cycle" in e.lower() for e in errs_c), errs_c)
+
+        # New-L3: check_cached_summary_mismatch detects changed dromics_dir and rho
+        summary = {
+            "inputs": {"deg_dir": "/run/deg", "dromics_dir": "/run/dr_a"},
+            "parameters": {"rho": 0.01, "min_ke_genes": 5, "min_ke_coverage": 50.0, "n_boot": 1000},
+        }
+        self.assertEqual(
+            aop_helpers.check_cached_summary_mismatch(
+                summary,
+                expected_inputs={"deg_dir": "/run/deg", "dromics_dir": "/run/dr_a"},
+                expected_params={"rho": 0.01, "min_ke_genes": 5, "min_ke_coverage": 50.0, "n_boot": 1000},
+            ),
+            [],
+        )
+        diffs = aop_helpers.check_cached_summary_mismatch(
+            summary,
+            expected_inputs={"deg_dir": "/run/deg", "dromics_dir": "/run/dr_b"},
+            expected_params={"rho": 0.05, "min_ke_genes": 5, "min_ke_coverage": 50.0, "n_boot": 1000},
+        )
+        self.assertEqual(len(diffs), 2, diffs)
+        self.assertTrue(any("DRomics dir changed" in d for d in diffs))
+        self.assertTrue(any("rho" in d for d in diffs))
 
 
 if __name__ == "__main__":

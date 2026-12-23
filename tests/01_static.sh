@@ -10,7 +10,7 @@ APP="${ROOT}/ARACRA"
 source "${HERE}/lib/assert.sh"
 
 section "Shell syntax"
-for f in "${APP}/setup.sh" "${APP}/run_app.sh" "${APP}/lib/aracra_common.sh"; do
+for f in "${APP}/setup.sh" "${APP}/run_app.sh" "${APP}/lib/aracra_common.sh" "${HERE}/06_aop_fixture.sh"; do
     assert_ok "bash -n $(basename "$f")" bash -n "$f"
 done
 
@@ -19,6 +19,10 @@ assert_ok "python parse aracra_star_app.py" \
     python3 -c "import ast,sys;ast.parse(open(sys.argv[1]).read())" "${APP}/aracra_star_app.py"
 assert_ok "python parse app_helpers.py" \
     python3 -c "import ast,sys;ast.parse(open(sys.argv[1]).read())" "${APP}/app_helpers.py"
+assert_ok "python parse aop_helpers.py" \
+    python3 -c "import ast,sys;ast.parse(open(sys.argv[1]).read())" "${APP}/aop_helpers.py"
+assert_ok "python parse aop_ui.py" \
+    python3 -c "import ast,sys;ast.parse(open(sys.argv[1]).read())" "${APP}/aop_ui.py"
 for pyf in "${APP}"/scripts/*.py; do
     assert_ok "python parse $(basename "$pyf")" \
         python3 -c "import ast,sys;ast.parse(open(sys.argv[1]).read())" "$pyf"
@@ -174,47 +178,97 @@ PY
 [ $? -eq 0 ] && pass "dr_criterion default is AICc everywhere" \
              || fail "dr_criterion default is AICc everywhere"
 
-# Every local .py module imported by aracra_star_app.py must be copied into Dockerfile.
+# Every local .py module imported (directly or transitively) by aracra_star_app.py
+# must be copied into Dockerfile, and ARACRA/aop_packs must be copied as well.
 python3 - "$ROOT" <<'PY'
-import ast, pathlib, re, sys
+import ast, collections, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 app_dir = root / "ARACRA"
-tree = ast.parse((app_dir / "aracra_star_app.py").read_text())
 local_mods = set()
-for node in ast.walk(tree):
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            mod = alias.name.split(".")[0]
-            if (app_dir / f"{mod}.py").is_file():
+visited = set()
+queue = collections.deque([app_dir / "aracra_star_app.py"])
+while queue:
+    src_path = queue.popleft()
+    if src_path in visited or not src_path.is_file():
+        continue
+    visited.add(src_path)
+    tree = ast.parse(src_path.read_text())
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.Import):
+            names = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module.split(".")[0]]
+        for mod in names:
+            cand = app_dir / f"{mod}.py"
+            if cand.is_file():
                 local_mods.add(f"ARACRA/{mod}.py")
-    elif isinstance(node, ast.ImportFrom) and node.module:
-        mod = node.module.split(".")[0]
-        if (app_dir / f"{mod}.py").is_file():
-            local_mods.add(f"ARACRA/{mod}.py")
+                if cand not in visited:
+                    queue.append(cand)
 copy_lines = "\n".join(
     ln for ln in (root / "Dockerfile").read_text().splitlines()
     if ln.lstrip().startswith("COPY ")
 )
 missing = sorted(m for m in local_mods if not re.search(r"\b" + re.escape(m) + r"\b", copy_lines))
+if not re.search(r"\bARACRA/aop_packs\b", copy_lines):
+    missing.append("ARACRA/aop_packs")
 if missing:
     print("  MISSING from Dockerfile COPY: " + ", ".join(missing))
     sys.exit(1)
-print("  Dockerfile copies all local app modules: " + ", ".join(sorted(local_mods)))
+print("  Dockerfile copies all local app modules (transitive) + aop_packs: " + ", ".join(sorted(local_mods)))
 PY
-[ $? -eq 0 ] && pass "Dockerfile copies all local app modules" \
-             || fail "Dockerfile copies all local app modules"
+[ $? -eq 0 ] && pass "Dockerfile copies all local app modules (transitive) + aop_packs" \
+             || fail "Dockerfile copies all local app modules (transitive) + aop_packs"
+
+# Bundled AOP packs must validate (Schema v1.0, acyclic DAG, matching genes_sha256, MIT-clean no KEGG).
+python3 - "$ROOT" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "ARACRA"))
+import aop_helpers
+packs = sorted((root / "ARACRA" / "aop_packs").rglob("*.aop.json"))
+if not packs:
+    print("  FAIL  no bundled *.aop.json packs found"); sys.exit(1)
+ok_all = True
+for p in packs:
+    text = p.read_text(encoding="utf-8")
+    data = json.loads(text)
+    ok, errs, warns, _ = aop_helpers.validate_aop_pack(data)
+    if not ok:
+        print(f"  FAIL  {p.name}: {errs}"); ok_all = False
+    stored = data.get("genes_sha256")
+    actual = aop_helpers.compute_pack_genes_sha256(data)
+    if stored != actual:
+        print(f"  FAIL  {p.name}: genes_sha256 mismatch"); ok_all = False
+    # Ensure MIT-clean bundled packs contain zero KEGG pathway identifiers
+    for nd in data.get("nodes", []):
+        for sb in nd.get("source_bindings", []) or []:
+            gs = str(sb.get("gs_name", ""))
+            sub = str(sb.get("subcollection", ""))
+            if gs.upper().startswith("KEGG") or "KEGG" in sub.upper():
+                print(f"  FAIL  {p.name}: disallowed KEGG binding {gs}/{sub}"); ok_all = False
+    print(f"  pack {p.name}: ok={ok}, nodes={len(data.get('nodes', []))}, warnings={len(warns)}")
+sys.exit(0 if ok_all else 1)
+PY
+[ $? -eq 0 ] && pass "bundled AOP packs valid, hashed, and MIT-clean (no KEGG)" \
+             || fail "bundled AOP packs valid, hashed, and MIT-clean (no KEGG)"
+
+assert_contains "aop_ui.py defines EXPLORATORY_DISCLAIMER" "${APP}/aop_ui.py" 'EXPLORATORY_DISCLAIMER ='
+assert_contains "aop_ui.py renders EXPLORATORY_DISCLAIMER" "${APP}/aop_ui.py" 'st.warning(EXPLORATORY_DISCLAIMER)'
+# Pure-base-R isolation guard: aop_utils.R and run_aop.R must never source utils.R or load heavy Bioconductor stacks.
+assert_ok "aop_utils.R and run_aop.R stay Bioconductor-free" \
+    bash -c '! grep -E "source\(.*utils\.R|library\((DESeq2|edgeR|sva|DRomics|org\.Hs\.eg\.db)\)" "$1" "$2"' _ \
+    "${APP}/scripts/aop_utils.R" "${APP}/scripts/run_aop.R"
 
 # Legacy .xls reading needs xlrd in all install/runtime manifests.
 assert_contains "environment.yml includes xlrd" "${APP}/environment.yml" 'xlrd'
 assert_contains "setup.sh installs xlrd"        "${APP}/setup.sh"        'xlrd'
 assert_contains "run_app.sh installs xlrd"      "${APP}/run_app.sh"      'xlrd'
 
-# Check direct call signatures in aracra_star_app.py against local defs and app_helpers.
+# Check direct call signatures in aracra_star_app.py and aop_ui.py against local/helper defs.
 python3 - "$APP" <<'PY'
 import ast, pathlib, sys
 app = pathlib.Path(sys.argv[1])
-app_tree = ast.parse((app / "aracra_star_app.py").read_text())
-helper_tree = ast.parse((app / "app_helpers.py").read_text())
 
 def sig_of(fn: ast.FunctionDef):
     args = fn.args
@@ -234,51 +288,63 @@ def sig_of(fn: ast.FunctionDef):
         "allowed_kw": set(pos) - pos_only | set(kwonly),
     }
 
-sigs = {}
-for node in app_tree.body:
-    if isinstance(node, ast.FunctionDef):
-        sigs[node.name] = sig_of(node)
-
-helper_defs = {
-    node.name: sig_of(node)
-    for node in helper_tree.body
-    if isinstance(node, ast.FunctionDef)
-}
-for node in app_tree.body:
-    if isinstance(node, ast.ImportFrom) and node.module == "app_helpers":
-        for alias in node.names:
-            if alias.name in helper_defs:
-                sigs[alias.asname or alias.name] = helper_defs[alias.name]
+mod_defs_cache = {}
+for mod_name in ("app_helpers", "aop_ui", "aop_helpers"):
+    mod_path = app / f"{mod_name}.py"
+    if mod_path.is_file():
+        mod_tree = ast.parse(mod_path.read_text())
+        mod_defs_cache[mod_name] = {
+            node.name: sig_of(node)
+            for node in mod_tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
 
 errors = []
 checked = 0
-for node in ast.walk(app_tree):
-    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-        continue
-    name = node.func.id
-    if name not in sigs:
-        continue
-    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
-        continue
-    s = sigs[name]
-    checked += 1
-    n_pos = len(node.args)
-    kw_names = [k.arg for k in node.keywords]
-    if not s["has_vararg"] and n_pos > len(s["pos"]):
-        errors.append(f"line {node.lineno}: {name}() got {n_pos} positional args, max {len(s['pos'])}")
-    for kw in kw_names:
-        if not s["has_kwarg"] and kw not in s["allowed_kw"]:
-            errors.append(f"line {node.lineno}: {name}() unexpected keyword '{kw}'")
-    if not s["has_vararg"] and not s["has_kwarg"]:
-        bound = set(s["pos"][:n_pos]) | set(kw_names)
-        missing_pos = [p for p in s["pos"][:s["n_required_pos"]] if p not in bound]
-        missing_kw = sorted(k for k in s["req_kwonly"] if k not in kw_names)
-        if missing_pos:
-            errors.append(f"line {node.lineno}: {name}() missing required arg(s): {', '.join(missing_pos)}")
-        if missing_kw:
-            errors.append(f"line {node.lineno}: {name}() missing required kw-only arg(s): {', '.join(missing_kw)}")
+for caller_name, imports in [
+    ("aracra_star_app.py", ("app_helpers", "aop_ui", "aop_helpers")),
+    ("aop_ui.py", ("app_helpers", "aop_helpers")),
+]:
+    caller_tree = ast.parse((app / caller_name).read_text())
+    sigs = {
+        node.name: sig_of(node)
+        for node in caller_tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    for mod_name in imports:
+        mdefs = mod_defs_cache.get(mod_name, {})
+        for node in caller_tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == mod_name:
+                for alias in node.names:
+                    if alias.name in mdefs:
+                        sigs[alias.asname or alias.name] = mdefs[alias.name]
+    for node in ast.walk(caller_tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        name = node.func.id
+        if name not in sigs:
+            continue
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+            continue
+        s = sigs[name]
+        checked += 1
+        n_pos = len(node.args)
+        kw_names = [k.arg for k in node.keywords]
+        if not s["has_vararg"] and n_pos > len(s["pos"]):
+            errors.append(f"{caller_name}:{node.lineno}: {name}() got {n_pos} positional args, max {len(s['pos'])}")
+        for kw in kw_names:
+            if not s["has_kwarg"] and kw not in s["allowed_kw"]:
+                errors.append(f"{caller_name}:{node.lineno}: {name}() unexpected keyword '{kw}'")
+        if not s["has_vararg"] and not s["has_kwarg"]:
+            bound = set(s["pos"][:n_pos]) | set(kw_names)
+            missing_pos = [p for p in s["pos"][:s["n_required_pos"]] if p not in bound]
+            missing_kw = sorted(k for k in s["req_kwonly"] if k not in kw_names)
+            if missing_pos:
+                errors.append(f"{caller_name}:{node.lineno}: {name}() missing required arg(s): {', '.join(missing_pos)}")
+            if missing_kw:
+                errors.append(f"{caller_name}:{node.lineno}: {name}() missing required kw-only arg(s): {', '.join(missing_kw)}")
 
-print(f"  checked {checked} direct call(s) against {len(sigs)} local/helper function signatures")
+print(f"  checked {checked} direct call(s) across aracra_star_app.py and aop_ui.py")
 if errors:
     for e in errors:
         print("  FAIL  " + e)
