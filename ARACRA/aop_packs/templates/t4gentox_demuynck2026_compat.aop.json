@@ -1,0 +1,1147 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "t4gentox_demuynck2026_compat",
+  "pack_version": "1.0.0",
+  "title": "Genotoxicity AOP Template (T4GENTOX Structure, MIT-Clean)",
+  "endpoint_category": "Genotoxicity (Template)",
+  "aop_wiki_ids": [
+    "AOP:15",
+    "AOP:46",
+    "AOP:296",
+    "AOP:397"
+  ],
+  "description": "MIT-clean compatibility template mirroring the three-branch structure of Demuynck et al. (ALTEX 2026, Tab. S1: MCGT, ANG, CS/P53) without KEGG pathway IDs. Fixes the Tab. S1 typo (REACTOME_NONHOMOLOGOUS_END_JOINING_NHEJ) and ships curated core gene lists ready to run offline; optionally expand via scripts/build_aop_pack.R using open Reactome/PID/Hallmark sets.",
+  "is_template": true,
+  "provenance": {
+    "authors": [
+      "ARACRA Curation (adapted from Demuynck et al. 2026 structure)"
+    ],
+    "license": "MIT",
+    "references": [
+      "Demuynck E. et al. (2026) ALTEX doi:10.14573/altex.2609241",
+      "Sasaki J.C. et al. (2020) Mutat Res Rev Mutat Res 785:108313"
+    ],
+    "notes": "No KEGG-derived pathway identifiers are included. Reactome, PID, and Hallmark source_bindings can be expanded offline using scripts/build_aop_pack.R."
+  },
+  "applicability_domain": {
+    "species": "Homo sapiens",
+    "recommended_models": [
+      "HepaRG",
+      "TK6",
+      "HepG2 (direct-acting)"
+    ],
+    "caution_models": [
+      "Differentiated quiescent hepatocytes have low basal mitotic index for ANG genes"
+    ],
+    "supported_platforms": [
+      "rnaseq",
+      "temposeq"
+    ],
+    "recommended_exposure_hours": [
+      24,
+      72
+    ],
+    "max_cytotoxicity_pct": 50.0,
+    "requires_metabolic_competence": false
+  },
+  "branches": [
+    {
+      "id": "MCGT",
+      "label": "Mutagenicity / Clastogenicity",
+      "color": "#7c3aed",
+      "role": "specific"
+    },
+    {
+      "id": "ANG",
+      "label": "Aneugenicity / Mitotic Integrity",
+      "color": "#0891b2",
+      "role": "specific"
+    },
+    {
+      "id": "CS_P53",
+      "label": "Cellular Stress / p53 & Apoptosis",
+      "color": "#dc2626",
+      "role": "stress_reference"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "MIE_DNA_ADDUCTS",
+      "label": "DNA Alkylation / Bulky Adducts / Crosslinks",
+      "node_type": "MIE",
+      "branch_id": "MCGT",
+      "biological_level": "molecular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Direct physicochemical DNA lesion formation is non-transcriptional.",
+      "genes": []
+    },
+    {
+      "id": "KE_BER",
+      "label": "Base Excision Repair (BER)",
+      "node_type": "KE",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_BASE_EXCISION_REPAIR"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "APEX1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "OGG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "UNG",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MUTYH",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MPG",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NTHL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NEIL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NEIL2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "POLB",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "XRCC1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "LIG3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PARP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FEN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TDG",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_NER",
+      "label": "Nucleotide Excision Repair (NER)",
+      "node_type": "KE",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_GLOBAL_GENOME_NUCLEOTIDE_EXCISION_REPAIR_GG_NER"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_NUCLEOTIDE_EXCISION_REPAIR"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "XPC",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RAD23B",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CETN2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DDB1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DDB2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "XPA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC6",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERCC8",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RPA1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "POLH",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_MMR",
+      "label": "Mismatch Repair (MMR)",
+      "node_type": "KE",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_MISMATCH_REPAIR"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "MSH2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MSH3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MSH6",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MLH1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PMS2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "EXO1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PCNA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RFC1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "POLD1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "LIG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_DSB_HR_NHEJ",
+      "label": "Double-Strand Break Repair (HR / NHEJ)",
+      "node_type": "KE",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_NONHOMOLOGOUS_END_JOINING_NHEJ"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_HOMOLOGY_DIRECTED_REPAIR"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_DNA_DOUBLE_STRAND_BREAK_RESPONSE"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "ATM",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BRCA1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BRCA2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RAD51",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RAD52",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MRE11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RAD50",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NBN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "XRCC5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "XRCC6",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PRKDC",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "LIG4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "XRCC4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TP53BP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "H2AX",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_REPLICATION_STRESS",
+      "label": "Stalled Replication Fork / G2-M Checkpoint",
+      "node_type": "KE",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_ACTIVATION_OF_ATR_IN_RESPONSE_TO_REPLICATION_STRESS"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_G2_M_DNA_DAMAGE_CHECKPOINT"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "ATR",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ATRIP",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CHEK1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CHEK2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TOPBP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CLSPN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TIMELESS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TIPIN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "WEE1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CDC25A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CDC25C",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RRM2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FANCD2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FANCI",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "AO_MUTATIONS",
+      "label": "Increase, Mutations",
+      "node_type": "AO",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "apical_outcome",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Permanent DNA sequence alteration is not directly measured by mRNA abundance.",
+      "genes": []
+    },
+    {
+      "id": "AO_CHROM_ABERR",
+      "label": "Structural Chromosome Aberrations",
+      "node_type": "AO",
+      "branch_id": "MCGT",
+      "biological_level": "cellular",
+      "layer_role": "apical_outcome",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Cytogenetic endpoint; not directly measured by mRNA abundance.",
+      "genes": []
+    },
+    {
+      "id": "MIE_TUBULIN_BINDING",
+      "label": "Binding to Tubulin / AURK Inhibition",
+      "node_type": "MIE",
+      "branch_id": "ANG",
+      "biological_level": "molecular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Direct protein binding to tubulin or Aurora kinases is non-transcriptional.",
+      "genes": []
+    },
+    {
+      "id": "KE_AURORA_MITOTIC",
+      "label": "Aurora Kinase & Mitotic Spindle Assembly",
+      "node_type": "KE",
+      "branch_id": "ANG",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:PID",
+          "gs_name": "PID_AURORA_A_PATHWAY"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:PID",
+          "gs_name": "PID_AURORA_B_PATHWAY"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_AURKA_ACTIVATION_BY_TPX2"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "AURKA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AURKB",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TPX2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PLK1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "INCENP",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BIRC5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CDCA8",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CDK1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CCNB1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "KIF11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "KIF2C",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TUBB",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_SPINDLE_CHECKPOINT",
+      "label": "Spindle Assembly Checkpoint (SAC)",
+      "node_type": "KE",
+      "branch_id": "ANG",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_MITOTIC_SPINDLE_CHECKPOINT"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "BUB1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BUB1B",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BUB3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MAD2L1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MAD1L1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TTK",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CDC20",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ZWINT",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NDC80",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NUF2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SPC25",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SKA1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_CHROM_SEGREGATION",
+      "label": "Chromosome Segregation & Cohesion",
+      "node_type": "KE",
+      "branch_id": "ANG",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_SEPARATION_OF_SISTER_CHROMATIDS"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_RESOLUTION_OF_SISTER_CHROMATID_COHESION"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "ESPL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PTTG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SMC1A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SMC3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "RAD21",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "STAG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "STAG2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SGO1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CENPE",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CENPF",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "KNL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PRC1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "AO_ANEUPLOIDY",
+      "label": "Numerical Chromosome Aberrations",
+      "node_type": "AO",
+      "branch_id": "ANG",
+      "biological_level": "cellular",
+      "layer_role": "apical_outcome",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Cytogenetic aneuploidy endpoint; not directly measured by mRNA abundance.",
+      "genes": []
+    },
+    {
+      "id": "KE_P53_STRESS",
+      "label": "Cellular Stress / p53 Pathway",
+      "node_type": "KE",
+      "branch_id": "CS_P53",
+      "biological_level": "cellular",
+      "layer_role": "general_stress_cytotoxicity",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "H",
+          "gs_name": "HALLMARK_P53_PATHWAY"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "CDKN1A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MDM2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GADD45A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BBC3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BAX",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PMAIP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DDB2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TP53I3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BTG2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FAS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TNFRSF10B",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SESN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AEN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PHLDA3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ZMAT3",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_APOPTOSIS",
+      "label": "Increase, Apoptosis",
+      "node_type": "KE",
+      "branch_id": "CS_P53",
+      "biological_level": "cellular",
+      "layer_role": "general_stress_cytotoxicity",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "H",
+          "gs_name": "HALLMARK_APOPTOSIS",
+          "exclude_patterns": [
+            "^PSM[ABCD]\\d+$"
+          ]
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "CASP3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP7",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP8",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP9",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "APAF1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BID",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BAK1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BCL2L11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BIK",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BMF",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYCS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DIABLO",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MCL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BCL2",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "KER_1",
+      "source": "MIE_DNA_ADDUCTS",
+      "target": "KE_BER",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_2",
+      "source": "MIE_DNA_ADDUCTS",
+      "target": "KE_NER",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_3",
+      "source": "MIE_DNA_ADDUCTS",
+      "target": "KE_MMR",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_4",
+      "source": "KE_BER",
+      "target": "KE_REPLICATION_STRESS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_5",
+      "source": "KE_NER",
+      "target": "KE_REPLICATION_STRESS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_6",
+      "source": "KE_MMR",
+      "target": "KE_REPLICATION_STRESS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_7",
+      "source": "KE_REPLICATION_STRESS",
+      "target": "KE_DSB_HR_NHEJ",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_8",
+      "source": "KE_DSB_HR_NHEJ",
+      "target": "AO_CHROM_ABERR",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_9",
+      "source": "KE_REPLICATION_STRESS",
+      "target": "AO_MUTATIONS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_10",
+      "source": "KE_DSB_HR_NHEJ",
+      "target": "KE_P53_STRESS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_11",
+      "source": "MIE_TUBULIN_BINDING",
+      "target": "KE_AURORA_MITOTIC",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_12",
+      "source": "KE_AURORA_MITOTIC",
+      "target": "KE_SPINDLE_CHECKPOINT",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_13",
+      "source": "KE_SPINDLE_CHECKPOINT",
+      "target": "KE_CHROM_SEGREGATION",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_14",
+      "source": "KE_CHROM_SEGREGATION",
+      "target": "AO_ANEUPLOIDY",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_15",
+      "source": "KE_SPINDLE_CHECKPOINT",
+      "target": "KE_P53_STRESS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_16",
+      "source": "KE_P53_STRESS",
+      "target": "KE_APOPTOSIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    }
+  ],
+  "genes_sha256": "b6fe15521b53fea894186316ab866ed89763912a6e2dbcdb4198d5ed752349a2"
+}

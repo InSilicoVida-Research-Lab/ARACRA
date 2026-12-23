@@ -19,7 +19,7 @@ from pathlib import Path
 
 
 def strip_comments(text, style="hash"):
-    if style == "hash":
+    if style in ("hash", "python"):
         text = re.sub(r"(?m)^\s*#.*$", "", text)
     elif style == "slash":
         text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
@@ -46,6 +46,9 @@ def measure(path, style):
 
 FILES = [
     ("ARACRA/aracra_star_app.py",        "python", "Streamlit GUI"),
+    ("ARACRA/app_helpers.py",            "python", "GUI helpers"),
+    ("ARACRA/aop_helpers.py",            "python", "AOP helpers & DOT"),
+    ("ARACRA/aop_ui.py",                 "python", "AOP Explorer UI"),
     ("ARACRA/main.nf",                   "slash",  "Nextflow workflow"),
     ("ARACRA/setup.sh",                  "hash",   "Installer"),
     ("ARACRA/run_app.sh",                "hash",   "Launcher"),
@@ -53,8 +56,13 @@ FILES = [
     ("ARACRA/nextflow.config",           "slash",  "Config template"),
     ("ARACRA/scripts/run_dromics.R",     "hash",   "DRomics / BMD / tPOD"),
     ("ARACRA/scripts/run_deseq2.R",      "hash",   "Differential expression"),
+    ("ARACRA/scripts/run_enrichment.R",  "hash",   "Pathway enrichment"),
+    ("ARACRA/scripts/aop_utils.R",       "hash",   "Pure base-R AOP stats"),
+    ("ARACRA/scripts/run_aop.R",         "hash",   "AOP CLI runner"),
+    ("ARACRA/scripts/build_aop_pack.R",  "hash",   "AOP pack freezer"),
     ("ARACRA/scripts/utils.R",           "hash",   "Shared R helpers"),
     ("ARACRA/scripts/run_qc_check.R",    "hash",   "PCA QC"),
+    ("ARACRA/scripts/parse_metadata.py",   "python", "Metadata parsing"),
     ("ARACRA/scripts/qc_outlier_check.py", "python", "Grubbs + IQR outliers"),
     ("ARACRA/scripts/temposeq_counts.py",  "python", "TempO-Seq aggregation"),
     ("ARACRA/scripts/parse_temposeq_manifest.py", "python", "TempO-Seq manifest"),

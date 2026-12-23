@@ -13,8 +13,16 @@ to exclude BEFORE analysis runs.
 import streamlit as st
 import subprocess, os, signal, json, time, re, shutil
 import pandas as pd
+from io import StringIO
 from pathlib import Path
 from datetime import datetime
+
+from app_helpers import (
+    detect_completion, detect_featurecounts_and_sep, esc, is_safe_subpath,
+    match_sample_columns, sanitize_run_name, subset_for_comparison,
+    validate_sample_id, verify_pid_is_nextflow,
+)
+from aop_ui import render_aop_explorer_tab, render_inline_aop_card
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Configuration & Environment
@@ -114,33 +122,61 @@ def _process_env() -> dict:
     return env
 
 
-def launch_pipeline(cmd: list, work_dir: str) -> int:
-    """Launch a Nextflow command as a detached background process."""
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOG_FILE, "a") as f:
+def launch_pipeline(cmd: list, work_dir: str, log_path: Path, exit_code_path: Path) -> int:
+    """
+    Launch a Nextflow command as a detached background process.
+
+    A bash wrapper records the exit status in exit_code_path, so completion
+    does not depend on guessing from log text.
+    """
+    with open(log_path, "a") as f:
         f.write(f"\n{'=' * 60}\nStarted : {datetime.now()}\nCommand : {' '.join(cmd)}\n{'=' * 60}\n\n")
-    log_fd = os.open(str(LOG_FILE), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-    proc = subprocess.Popen(
-        cmd, cwd=work_dir,
-        stdout=log_fd, stderr=subprocess.STDOUT,
-        start_new_session=True,
-        env=_process_env(),
-    )
-    os.close(log_fd)
+    wrapper = [
+        "bash", "-c",
+        'ec="$1"; shift; "$@"; rc=$?; echo $rc > "$ec"; exit $rc',
+        "aracra_run_wrapper", str(exit_code_path), *cmd,
+    ]
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(
+            wrapper, cwd=work_dir,
+            stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=_process_env(),
+        )
     return proc.pid
+
+
+def _group_alive(pid: int, pgid: int) -> bool:
+    try:
+        os.waitpid(pid, os.WNOHANG)  # reap our own child so it cannot linger
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
 
 
 def stop_pipeline():
     pid = _load_pid()
     if not pid:
         return
+    # Never signal a recycled PID that now belongs to something else.
+    if Path("/proc").exists() and not verify_pid_is_nextflow(pid):
+        _clear_pid()
+        return
     try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except Exception:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+            deadline = time.time() + 15
+            while time.time() < deadline and _group_alive(pid, pgid):
+                time.sleep(0.5)
+            if _group_alive(pid, pgid):
+                os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
     _clear_pid()
 
 
@@ -181,21 +217,24 @@ def _is_running() -> bool:
     if not pid:
         return False
     try:
-        os.kill(pid, 0)  # check if process exists
-        try:
-            cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace")
-            # Check for nextflow OR java (nextflow runs as java process)
-            return "nextflow" in cmd.lower() or ("java" in cmd.lower() and "nextflow" in cmd.lower())
-        except FileNotFoundError:
-            # /proc not available (non-Linux): be conservative, check start time
-            start = _load_state().get("start_time")
-            if start:
-                try:
-                    elapsed = (datetime.now() - datetime.fromisoformat(start)).total_seconds()
-                    return elapsed < 86400  # assume it's ours if < 24h old
-                except Exception:
-                    pass
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped == pid:
             return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)  # check if process exists
+        if Path("/proc").exists():
+            return verify_pid_is_nextflow(pid)
+        # /proc not available (non-Linux): be conservative, check start time
+        start = _load_state().get("start_time")
+        if start:
+            try:
+                elapsed = (datetime.now() - datetime.fromisoformat(start)).total_seconds()
+                return elapsed < 86400  # assume it's ours if < 24h old
+            except Exception:
+                pass
+        return False
     except (ProcessLookupError, PermissionError):
         return False
 
@@ -216,30 +255,38 @@ def _elapsed(state: dict) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _active_log() -> tuple[Path, str | None, int]:
+    """(log file, exit-code file, byte offset) of the most recent launch."""
+    state = _load_state()
+    if state.get("log_path"):
+        return Path(state["log_path"]), state.get("exit_code_path"), int(state.get("log_offset", 0))
+    return LOG_FILE, None, 0
+
+
+def _read_log_end(max_bytes: int) -> str:
+    """The last max_bytes of the active run's log, never before its offset."""
+    path, _, offset = _active_log()
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        f.seek(max(offset, size - max_bytes, 0))
+        return f.read().decode(errors="replace")
+
+
 def log_tail(n: int = 80) -> str:
-    if not LOG_FILE.exists():
+    if not _active_log()[0].exists():
         return "Log will appear here when pipeline starts\u2026"
     try:
-        # Read from end of file — much faster for large logs
-        with open(LOG_FILE, "rb") as f:
-            f.seek(0, 2)  # seek to end
-            size = f.tell()
-            # Read last ~20KB which is plenty for 80 lines
-            read_size = min(size, 20480)
-            f.seek(max(0, size - read_size))
-            chunk = f.read().decode(errors="replace")
-        lines = chunk.splitlines()
-        return "\n".join(lines[-n:])
+        return "\n".join(_read_log_end(20480).splitlines()[-n:])
     except Exception as e:
         return f"Error reading log: {e}"
 
 
 def parse_progress() -> dict:
     progress = {}
-    if not LOG_FILE.exists():
+    if not _active_log()[0].exists():
         return progress
     try:
-        for line in LOG_FILE.read_text(errors="replace").splitlines()[-300:]:
+        for line in _read_log_end(262144).splitlines()[-300:]:
             m = re.search(
                 r"process\s*>\s*(\w+)[^\[]*\[(\d+)%\]\s+(\d+)\s+of\s+(\d+)", line
             )
@@ -283,21 +330,18 @@ PROCESS_LABELS = {
     "MULTIQC":                  "13. MultiQC",
     "DESEQ2_ANALYSIS":          "14. DESeq2",
     "DROMICS_ANALYSIS":         "15. DRomics / BMD",
+    "ENRICHMENT_ANALYSIS":      "14b. Pathway enrichment",
+    "QC_EXPRESSION_CHECK":      "Expression QC (PCA)",
+    "PARSE_TEMPOSEQ_MANIFEST":  "TempO-Seq: parse manifest",
+    "BUILD_TEMPOSEQ_STAR_INDEX": "TempO-Seq: build probe index",
+    "TEMPOSEQ_STAR_ALIGN":      "TempO-Seq: probe alignment",
+    "TEMPOSEQ_AGGREGATE_COUNTS": "TempO-Seq: aggregate counts",
 }
 
 
-def detect_completion() -> str | None:
-    if not LOG_FILE.exists():
-        return None
-    try:
-        tail = "\n".join(LOG_FILE.read_text(errors="replace").splitlines()[-20:])
-        if "SUCCESS" in tail or "\u2705" in tail:
-            return "completed"
-        if "FAILED" in tail or "\u274c" in tail or "ERROR ~" in tail:
-            return "failed"
-    except Exception:
-        pass
-    return None
+def _run_outcome() -> str | None:
+    log_path, exit_code_path, offset = _active_log()
+    return detect_completion(log_path, exit_code_path, offset)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -369,11 +413,17 @@ def check_tools() -> dict:
     return result
 
 
+R_PACKAGES = [
+    "DESeq2", "edgeR", "sva", "org.Hs.eg.db", "GO.db", "KEGGREST", "AnnotationDbi",
+    "dplyr", "readxl", "ggplot2", "ggrepel", "stringr", "jsonlite", "DRomics", "optparse",
+]
+
+
 @st.cache_data(ttl=300)
 def check_r_packages() -> tuple[bool, list]:
-    script = """
-pkgs <- c("DESeq2","edgeR","sva","org.Hs.eg.db","GO.db","KEGGREST","AnnotationDbi",
-          "dplyr","readxl","ggplot2","ggrepel","stringr","jsonlite","DRomics","optparse")
+    names = ",".join(f'"{p}"' for p in R_PACKAGES)
+    script = f"""
+pkgs <- c({names})
 miss <- pkgs[!sapply(pkgs, requireNamespace, quietly=TRUE)]
 if (length(miss)) cat("MISSING:", paste(miss, collapse=",")) else cat("OK")
 """
@@ -382,10 +432,13 @@ if (length(miss)) cat("MISSING:", paste(miss, collapse=",")) else cat("OK")
             ["Rscript", "-e", script],
             capture_output=True, text=True, timeout=30, env=_process_env(),
         )
-        out = (r.stdout + r.stderr).strip()
+        out = r.stdout.strip()
         if "MISSING:" in out:
-            return False, out.replace("MISSING:", "").strip().split(",")
-        return True, []
+            miss = out.split("MISSING:", 1)[1].split(",")
+            return False, [m.strip() for m in miss]
+        if r.returncode == 0 and out.endswith("OK"):
+            return True, []
+        return False, [(r.stderr.strip() or "package check failed")[-200:]]
     except Exception as e:
         return False, [str(e)]
 
@@ -459,11 +512,36 @@ def get_sysinfo() -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _make_run_name(treatment: str, control: str) -> str:
-    def _short(s):
-        s = re.sub(r"[^A-Za-z0-9]+", "_", s.strip())[:20].strip("_")
-        return s or "X"
-    return f"{_short(treatment)}_vs_{_short(control)}"
+def _make_run_name(treatment: str, control: str, add_timestamp: bool = False) -> str:
+    def _short(x):
+        return sanitize_run_name(str(x), add_timestamp=False)[:14].strip("_-")
+
+    return sanitize_run_name(
+        f"{_short(treatment)}_vs_{_short(control)}", add_timestamp=add_timestamp
+    )
+
+
+def _read_count_table(source, **kwargs) -> pd.DataFrame:
+    """
+    Read a delimited count matrix from a path or from its text.
+
+    Skips leading '#' comments and drops featureCounts annotation columns.
+    """
+    if isinstance(source, Path):
+        head = []
+        with open(source, errors="replace") as f:
+            for line in f:
+                head.append(line)
+                if line.strip() and not line.startswith("#"):
+                    break
+        is_fc, sep, skip = detect_featurecounts_and_sep("".join(head))
+        df = pd.read_csv(source, sep=sep, skiprows=skip, **kwargs)
+    else:
+        is_fc, sep, skip = detect_featurecounts_and_sep(source)
+        df = pd.read_csv(StringIO(source), sep=sep, skiprows=skip, **kwargs)
+    if is_fc:
+        df = df.drop(columns=["Chr", "Start", "End", "Strand", "Length"])
+    return df
 
 
 # ── Column mapping helpers ───────────────────────────────────────────────────
@@ -527,6 +605,11 @@ def _apply_column_mapping(df: pd.DataFrame, col_map: dict) -> pd.DataFrame:
     rename_map = {user_col: std_name for std_name, user_col in col_map.items()
                   if user_col in df_out.columns and user_col != std_name}
     if rename_map:
+        # Drop pre-existing unmapped columns that would duplicate a target name.
+        colliding = [dst for dst in rename_map.values()
+                     if dst in df_out.columns and dst not in rename_map]
+        if colliding:
+            df_out = df_out.drop(columns=colliding)
         df_out = df_out.rename(columns=rename_map)
     # Add missing optional columns with defaults
     if "Batch" not in df_out.columns:
@@ -551,40 +634,18 @@ def _subset_for_comparison(
     Subset count matrix and metadata to only samples matching treatment/control.
     Returns (subsetted_counts_path, subsetted_metadata_path, n_samples) or (None, None, 0) on error.
     """
-    if meta_df is None or "Treatment" not in meta_df.columns or "Sample_Name" not in meta_df.columns:
+    counts_sub, meta_sub = subset_for_comparison(
+        _read_count_table(Path(count_matrix_path)), meta_df, treatment, control,
+    )
+    if counts_sub is None:
         return None, None, 0
 
-    # Filter metadata to selected treatment + control
-    meta_sub = meta_df[meta_df["Treatment"].isin([treatment, control])].copy()
-    if meta_sub.empty:
-        return None, None, 0
-
-    sample_names = set(meta_sub["Sample_Name"].astype(str).tolist())
-
-    # Read count matrix and subset columns
-    cm_path = Path(count_matrix_path)
-    first_line = cm_path.read_text().split("\n", 1)[0]
-    sep = "\t" if "\t" in first_line else ","
-    df_counts = pd.read_csv(cm_path, sep=sep)
-
-    # Find the gene ID column (first column or named gene_id/Geneid)
-    gene_col = df_counts.columns[0]
-    sample_cols = [c for c in df_counts.columns if c in sample_names]
-
-    if not sample_cols:
-        return None, None, 0
-
-    df_counts_sub = df_counts[[gene_col] + sample_cols]
-
-    # Save subsetted files
     run_dir = Path(outdir) / "runs" / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     sub_counts_path = run_dir / "subset_counts.csv"
     sub_meta_path = run_dir / "subset_metadata.csv"
 
-    df_counts_sub.to_csv(sub_counts_path, index=False)
-    # Only keep samples that are in both metadata and count matrix
-    meta_sub = meta_sub[meta_sub["Sample_Name"].astype(str).isin(sample_cols)]
+    counts_sub.to_csv(sub_counts_path, index=False)
     meta_sub.to_csv(sub_meta_path, index=False)
 
     return str(sub_counts_path), str(sub_meta_path), len(meta_sub)
@@ -725,7 +786,28 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
             f"Mean mapping: {align.get('mean_mapping', '?')}% "
             f"\u00b1 {align.get('std_mapping', '?')}%  |  "
             f"n={align.get('n_samples', '?')}  |  "
-            "Flagged = both IQR AND Grubbs agree"
+            "Flagged = IQR AND Grubbs agree on low unique mapping, low total reads "
+            "or high multi-mapping; near-empty wells (< 1,000 reads) are always flagged"
+        )
+
+    untested = pca.get("untested_groups")
+    if untested:
+        if isinstance(untested, dict):
+            untested = [f"{k} (n={_unbox(v, '?')})" for k, v in untested.items()]
+        elif not isinstance(untested, list):
+            untested = [untested]
+        names = []
+        for g in untested:
+            if isinstance(g, dict):
+                name = _unbox(g.get("group", g.get("condition", g.get("name"))), "?")
+                n = _unbox(g.get("n", g.get("n_samples")))
+                names.append(f"{name} (n={n})" if n is not None else str(name))
+            else:
+                names.append(str(_unbox(g, "")))
+        st.info(
+            "Not tested for PCA outliers because the group has fewer than 3 "
+            f"samples: {', '.join(names)}",
+            icon="\u2139\ufe0f",
         )
 
     # Layer 2 table
@@ -816,14 +898,33 @@ def _show_qc_review(flags: dict, all_samples: list[str], key_prefix: str = "full
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _jv(d: dict, k: str, default=0):
-    """Extract a value, unwrapping R jsonlite list wrappers."""
+    """Extract a value, unwrapping R jsonlite list wrappers and NA/null."""
     v = d.get(k, default)
-    return v[0] if isinstance(v, list) and v else v
+    if isinstance(v, list):
+        v = v[0] if v else default
+    if v is None or v == "NA":
+        return default
+    return v
 
 
-def display_results(run_dir: Path):
+def _fmt_num(val, ndigits: int = 4, suffix: str = "") -> str:
+    """Safely format a numeric JSON field that may be None/'NA'."""
+    if val is None or val == "NA":
+        return "N/A"
+    try:
+        return f"{round(float(val), ndigits)}{suffix}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def display_results(run_dir: Path, key_prefix: str = "results", dr_run_dir: Path = None):
+    """
+    Render one run. key_prefix keeps widget keys unique across tabs;
+    dr_run_dir is used when DRomics was run into its own folder.
+    """
     deg_dir = run_dir / "deg_results"
-    dr_dir  = run_dir / "dromics_results"
+    dr_dir  = (dr_run_dir or run_dir) / "dromics_results"
+    key_id  = f"{key_prefix}_{run_dir.name}"
 
     # --- DESeq2 ---
     st.markdown("#### DESeq2")
@@ -842,8 +943,8 @@ def display_results(run_dir: Path):
             [n_samples, f"{n_genes:,}", f"{n_degs:,}", f"{n_up:,}", f"{n_down:,}"],
             ["Samples", "Genes Tested", "DEGs (FDR<0.05)", "\u2b06 Upregulated", "\u2b07 Downregulated"]):
             col.markdown(
-                f'<div class="metric-card"><div class="val">{val}</div>'
-                f'<div class="lab">{label}</div></div>',
+                f'<div class="metric-card"><div class="val">{esc(val)}</div>'
+                f'<div class="lab">{esc(label)}</div></div>',
                 unsafe_allow_html=True)
 
         # Info line
@@ -878,7 +979,7 @@ def display_results(run_dir: Path):
                     col.download_button(
                         f"\u2b07 {fname.replace('_', ' ').replace('.csv', '')}",
                         fp.read_bytes(), file_name=fname, mime="text/csv",
-                        key=f"dl_{run_dir.name}_{fname}",
+                        key=f"dl_{key_id}_{fname}",
                     )
     else:
         st.info("No DESeq2 results in this run.")
@@ -891,7 +992,9 @@ def display_results(run_dir: Path):
     enrich_summary_path = enrich_dir / "enrichment_summary.json"
     if enrich_summary_path.exists():
         es = json.loads(enrich_summary_path.read_text())
-        if es.get("status") == "skipped":
+        if _jv(es, "reason", "") == "error" or _jv(es, "status", "") == "error":
+            st.error(f"Pathway enrichment failed. {_jv(es, 'error', '')}")
+        elif es.get("status") == "skipped":
             _reason = {
                 "no_degs": "No DEG file was produced by DESeq2.",
                 "zero_degs": "Zero significant DEGs at the configured FDR/log2FC threshold — nothing to test for enrichment.",
@@ -911,6 +1014,9 @@ def display_results(run_dir: Path):
                 st.info("ℹ No databases were run.")
             for tag, r in results.items():
                 label = r.get("label", tag)
+                if _jv(r, "reason", "") == "error":
+                    st.error(f"**{label}** enrichment failed. {_jv(r, 'error', '')}")
+                    continue
                 if not r.get("ran"):
                     _why = {
                         "package_missing": "required R package not installed",
@@ -939,7 +1045,7 @@ def display_results(run_dir: Path):
                         st.download_button(
                             f"⬇ {label} results (CSV)",
                             csv_path.read_bytes(), file_name=csv_path.name, mime="text/csv",
-                            key=f"dl_{run_dir.name}_{tag}",
+                            key=f"dl_{key_id}_{tag}",
                         )
     else:
         st.info("No pathway enrichment results in this run "
@@ -964,17 +1070,17 @@ def display_results(run_dir: Path):
         ]
         if ds.get("bmd_performed") and ds.get("bmd_summary"):
             bms = ds["bmd_summary"]
-            median_bmd = round(float(_jv(bms, "median_bmd", 0)), 4)
-            metrics.append((f"{median_bmd} \u03bcM", "Median Gene BMD"))
+            median_bmd = _fmt_num(_jv(bms, "median_bmd", None), 4, " \u03bcM")
+            metrics.append((median_bmd, "Median Gene BMD"))
         if ds.get("tpod_performed") and ds.get("tpod_summary"):
-            tpod_val = round(float(_jv(ds["tpod_summary"], "tpod_value", 0)), 4)
-            metrics.append((f"{tpod_val} \u03bcM", "tPOD (NTP 2018)"))
+            tpod_val = _fmt_num(_jv(ds["tpod_summary"], "tpod_value", None), 4, " \u03bcM")
+            metrics.append((tpod_val, "tPOD (NTP 2018)"))
 
         mc = st.columns(len(metrics))
         for col, (val, label) in zip(mc, metrics):
             col.markdown(
-                f'<div class="metric-card"><div class="val">{val}</div>'
-                f'<div class="lab">{label}</div></div>',
+                f'<div class="metric-card"><div class="val">{esc(val)}</div>'
+                f'<div class="lab">{esc(label)}</div></div>',
                 unsafe_allow_html=True)
 
         # ── Batch / PCA info line ─────────────────────────────────────────────
@@ -1021,7 +1127,7 @@ def display_results(run_dir: Path):
                     f1, f2, f3, f4 = st.columns(4)
                     f1.metric("Removed: BMD > max dose",
                                _jv(ntp, "n_removed_maxdose", 0),
-                               help=f"max dose = {round(float(_jv(ntp, 'max_dose', 0)), 4)} µM")
+                               help=f"max dose = {_fmt_num(_jv(ntp, 'max_dose', None), 4, ' µM')}")
                     f2.metric("Flagged: BMD extrapolated",
                                _jv(ntp, "n_extrapolated", 0),
                                help=f"threshold = lowest_dose / {_jv(ntp, 'extrap_factor', 10)}")
@@ -1044,17 +1150,17 @@ def display_results(run_dir: Path):
             st.markdown(
                 f'<div class="box-info" style="border-color:rgba(255,87,34,.4);background:rgba(255,87,34,.04)">'
                 f'\U0001f3af <b>Transcriptomic Point of Departure (tPOD): '
-                f'{round(float(_jv(tpod, "tpod_value", 0)), 4)} \u03bcM</b><br>'
-                f'Pathway: <b>{_jv(tpod, "tpod_pathway", "?")}</b> '
-                f'({_jv(tpod, "tpod_pathway_id", "")}) &nbsp;\u00b7&nbsp; '
-                f'Category: {_jv(tpod, "tpod_category", "?")} &nbsp;\u00b7&nbsp; '
-                f'{_jv(tpod, "tpod_n_genes", "?")} genes &nbsp;\u00b7&nbsp; '
-                f'{_jv(tpod, "tpod_coverage", "?")}% coverage &nbsp;\u00b7&nbsp; '
+                f'{_fmt_num(_jv(tpod, "tpod_value", None), 4, " \u03bcM")}</b><br>'
+                f'Pathway: <b>{esc(_jv(tpod, "tpod_pathway", "?"))}</b> '
+                f'({esc(_jv(tpod, "tpod_pathway_id", ""))}) &nbsp;\u00b7&nbsp; '
+                f'Category: {esc(_jv(tpod, "tpod_category", "?"))} &nbsp;\u00b7&nbsp; '
+                f'{esc(_jv(tpod, "tpod_n_genes", "?"))} genes &nbsp;\u00b7&nbsp; '
+                f'{esc(_jv(tpod, "tpod_coverage", "?"))}% coverage &nbsp;\u00b7&nbsp; '
                 f'Method: NTP 2018 gene set &nbsp;\u00b7&nbsp; '
-                f'{_jv(tpod, "n_pathways_tested", "?")} pathways tested<br>'
+                f'{esc(_jv(tpod, "n_pathways_tested", "?"))} pathways tested<br>'
                 f'<span style="color:#7a90a4;font-size:.75rem">'
-                f'Gene-level median BMD: {round(float(_jv(tpod, "gene_level_median", 0)), 4)} \u03bcM '
-                f'&nbsp;\u00b7&nbsp; Gene-level Q25: {round(float(_jv(tpod, "gene_level_q25", 0)), 4)} \u03bcM'
+                f'Gene-level median BMD: {_fmt_num(_jv(tpod, "gene_level_median", None), 4, " \u03bcM")} '
+                f'&nbsp;\u00b7&nbsp; Gene-level Q25: {_fmt_num(_jv(tpod, "gene_level_q25", None), 4, " \u03bcM")}'
                 f'</span></div>',
                 unsafe_allow_html=True)
 
@@ -1066,15 +1172,17 @@ def display_results(run_dir: Path):
                     for key, m in tpod_methods.items():
                         if isinstance(m, dict):
                             _val = m.get("value")
+                            _genes = m.get("n_genes_used")
+                            _cov = m.get("coverage_pct")
                             rows.append({
                                 "Method":       m.get("label", key),
                                 # None when no gene set qualified (e.g. nothing
                                 # cleared the coverage-gated method's threshold)
-                                "tPOD (µM)":    round(float(_val), 6) if _val is not None else None,
+                                "tPOD (µM)":    round(float(_val), 6) if _val not in (None, "", "NA") else None,
                                 "Reference":    m.get("ref", ""),
-                                "Genes Used":   m.get("n_genes_used", ""),
+                                "Genes Used":   float(_genes) if _genes not in (None, "", "NA") else None,
                                 "Pathway":      m.get("pathway_name", ""),
-                                "Coverage (%)": m.get("coverage_pct", ""),
+                                "Coverage (%)": float(_cov) if _cov not in (None, "", "NA") else None,
                             })
                     if rows:
                         st.dataframe(
@@ -1200,10 +1308,12 @@ def display_results(run_dir: Path):
                 dl_cols[i % 4].download_button(
                     f"\u2b07 {fname.replace('_', ' ').replace('.csv', '')}",
                     fp.read_bytes(), file_name=fname, mime="text/csv",
-                    key=f"dl_{run_dir.name}_{fname}",
+                    key=f"dl_{key_id}_{fname}",
                 )
     else:
         st.info("No DRomics results in this run.")
+
+    render_inline_aop_card(run_dir)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1300,6 +1410,13 @@ _defaults = {
     "pathway_min_coverage": 20.0,
     "fold_change_min":  0.0,
     "use_msigdb":       True,
+    "include_c2_cgp":   False,
+    "pathway_universe": "measured",
+    "batch_adjust_dromics": False,
+    "deseq2_design_mode": "auto",
+    "qc_mode":          "auto",
+    "cpm_thresh":       1.0,
+    "min_prop":         0.75,
     # Pathway enrichment (ORA). Pre-registered here — not just set by their
     # own widgets in tab_params — because _build_params() (called from
     # tab_full/tab_analysis, which render *before* tab_params in script
@@ -1337,7 +1454,7 @@ running = _is_running()
 
 # If state says running but process is dead → detect final status
 if state.get("status") == "running" and not running:
-    final = detect_completion()
+    final = _run_outcome()
     state["status"] = final or "failed"
     _save_state(state)
     _clear_pid()
@@ -1405,10 +1522,10 @@ with st.sidebar:
     st.markdown(
         f'<div class="box-sys">'
         f'\U0001f5a5 <b>System</b><br>'
-        f'&nbsp;&nbsp;RAM: {sysinfo["ram_total"]} ({sysinfo["ram_avail"]} free)<br>'
-        f'&nbsp;&nbsp;CPUs: {sysinfo["cpus"]}<br>'
-        f'&nbsp;&nbsp;Disk: {sysinfo["disk"]}<br>'
-        f'&nbsp;&nbsp;Aligner: {RECOMMENDED_ALIGNER.upper()}'
+        f'&nbsp;&nbsp;RAM: {esc(sysinfo["ram_total"])} ({esc(sysinfo["ram_avail"])} free)<br>'
+        f'&nbsp;&nbsp;CPUs: {esc(sysinfo["cpus"])}<br>'
+        f'&nbsp;&nbsp;Disk: {esc(sysinfo["disk"])}<br>'
+        f'&nbsp;&nbsp;Aligner: {esc(RECOMMENDED_ALIGNER.upper())}'
         f'</div>',
         unsafe_allow_html=True,
     )
@@ -1440,7 +1557,7 @@ with st.sidebar:
     _missing_refs = [n for n, okv in _ref_status if not okv]
     if _missing_refs:
         st.markdown(
-            f'<div class="box-warn">\u26a0 Missing: {", ".join(_missing_refs)}'
+            f'<div class="box-warn">\u26a0 Missing: {esc(", ".join(_missing_refs))}'
             f'<br><span style="font-size:.7rem">Related modules are disabled. '
             f'Re-run setup.sh to fetch them.</span></div>',
             unsafe_allow_html=True,
@@ -1502,7 +1619,7 @@ with st.sidebar:
             else:
                 cls, icon = "tok-ok", "\u2714"
             st.markdown(
-                f'<span class="{cls}">{icon} {name}: {info["ver"][:48]}</span>',
+                f'<span class="{cls}">{icon} {esc(name)}: {esc(info["ver"][:48])}</span>',
                 unsafe_allow_html=True,
             )
         if any(i.get("old") for i in st.session_state.tools.values()):
@@ -1512,16 +1629,22 @@ with st.sidebar:
             )
         r_ok, r_miss = check_r_packages()
         if r_ok:
-            st.markdown('<span class="tok-ok">\u2714 R packages (12/12)</span>', unsafe_allow_html=True)
-        else:
             st.markdown(
-                f'<span class="tok-err">\u2718 R missing: {", ".join(r_miss)}</span>',
+                f'<span class="tok-ok">\u2714 R packages ({len(R_PACKAGES)}/{len(R_PACKAGES)})</span>',
+                unsafe_allow_html=True,
+            )
+        else:
+            found = [p for p in R_PACKAGES if p not in r_miss]
+            count = (f"({len(found)}/{len(R_PACKAGES)}) "
+                     if all(m in R_PACKAGES for m in r_miss) else "")
+            st.markdown(
+                f'<span class="tok-err">\u2718 R packages {count}missing: {esc(", ".join(r_miss))}</span>',
                 unsafe_allow_html=True,
             )
 
     if running:
         st.divider()
-        st.markdown(f'<span class="tok-ok">\u2699 PID: {_load_pid()}</span>', unsafe_allow_html=True)
+        st.markdown(f'<span class="tok-ok">\u2699 PID: {esc(_load_pid())}</span>', unsafe_allow_html=True)
         st.caption("Detached \u2014 safe to close browser")
 
 
@@ -1529,14 +1652,23 @@ with st.sidebar:
 #  TABS
 # ═════════════════════════════════════════════════════════════════════════════
 
-tab_full, tab_analysis, tab_params, tab_results = st.tabs([
+tab_full, tab_analysis, tab_params, tab_results, tab_aop = st.tabs([
     "\U0001f680 Full Pipeline", "\U0001f52c DESeq2 / DRomics", "\u2699 Parameters", "\U0001f4ca Results",
+    "\U0001f578\ufe0f AOP Explorer",
 ])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Shared: build Nextflow params dict
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _read_threshold(platform_temposeq: bool) -> int:
+    """TempO-Seq depth is far below RNA-seq, so drop the untouched RNA-seq default."""
+    value = st.session_state.read_thresh
+    if platform_temposeq and value == _defaults["read_thresh"]:
+        return 0
+    return value
 
 
 def _build_params(
@@ -1602,7 +1734,7 @@ def _build_params(
         "run_star":           (aligner.lower() == "star") and not is_phase2,
         "run_hisat2":         (aligner.lower() == "hisat2") and not is_phase2,
         "run_samtools_stats": (not no_aligner) and not is_phase2,
-        "run_strandedness":   use_strand and _file_ok(bed) and not is_phase2 and not platform_temposeq,
+        "run_strandedness":   use_strand and _file_ok(hk_bed) and not is_phase2 and not platform_temposeq,
         "run_coverage_hk":    use_cov_hk and _file_ok(hk_bed) and not is_phase2 and not platform_temposeq,
         "run_coverage_full":  use_cov_full and _file_ok(bed) and not is_phase2 and not platform_temposeq,
         "run_read_distribution": run_read_dist and (not no_aligner) and _file_ok(bed) and not is_phase2 and not platform_temposeq,
@@ -1628,7 +1760,15 @@ def _build_params(
         "fdr_strict":         st.session_state.fdr_strict,
         "fdr_relaxed":        st.session_state.fdr_relaxed,
         "log2fc_threshold":   st.session_state.log2fc,
-        "read_threshold":     st.session_state.read_thresh,
+        "read_threshold":     _read_threshold(platform_temposeq),
+        "cpm_thresh":         st.session_state.cpm_thresh,
+        "min_prop":           st.session_state.min_prop,
+        "use_msigdb":         st.session_state.use_msigdb,
+        "include_c2_cgp":     st.session_state.include_c2_cgp,
+        "pathway_universe":   st.session_state.pathway_universe,
+        "batch_adjust_dromics": st.session_state.batch_adjust_dromics,
+        "deseq2_design_mode": st.session_state.deseq2_design_mode,
+        "qc_mode":            st.session_state.qc_mode,
         "dr_fdr":             st.session_state.dr_fdr,
         "dr_criterion":       st.session_state.dr_criterion,
         "perform_bmd":        st.session_state.perform_bmd,
@@ -1658,10 +1798,21 @@ def _build_params(
 
 
 def _launch_with_params(params_dict: dict, run_name: str, mode: str = "full", phase: str = "full"):
-    """Write params JSON and launch Nextflow."""
-    Path(outdir).mkdir(parents=True, exist_ok=True)
-    params_file = Path(outdir) / "nextflow_params.json"
+    """Write the run's params, log and exit-code files into its folder and launch."""
+    runs_dir = Path(outdir) / "runs"
+    run_dir = (runs_dir / run_name).resolve()
+    if not is_safe_subpath(run_dir, runs_dir):
+        st.error(f"Unsafe run name: {run_name!r}")
+        st.stop()
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    params_file = run_dir / "nextflow_params.json"
     params_file.write_text(json.dumps(params_dict, indent=2))
+    log_path = run_dir / "run.log"
+    exit_code_path = run_dir / "exit_code"
+    exit_code_path.unlink(missing_ok=True)
+    # A reused folder keeps its earlier log; only read what this launch appends.
+    log_offset = log_path.stat().st_size if log_path.exists() else 0
 
     cmd = [
         "nextflow", "run", str(MAIN_NF),
@@ -1673,7 +1824,7 @@ def _launch_with_params(params_dict: dict, run_name: str, mode: str = "full", ph
     if resume:
         cmd.append("-resume")
 
-    pid = launch_pipeline(cmd, str(PIPELINE_DIR))
+    pid = launch_pipeline(cmd, str(PIPELINE_DIR), log_path, exit_code_path)
     _save_pid(pid)
     _save_state({
         "status":     "running",
@@ -1682,6 +1833,10 @@ def _launch_with_params(params_dict: dict, run_name: str, mode: str = "full", ph
         "mode":       mode,
         "phase":      phase,
         "run_name":   run_name,
+        "log_path":       str(log_path),
+        "exit_code_path": str(exit_code_path),
+        "log_offset":     log_offset,
+        "params_file":    str(params_file),
     })
     # Track the active run in session state so other tabs can detect staleness
     st.session_state._current_run_id = f"{run_name}_{datetime.now().isoformat()}"
@@ -1700,7 +1855,7 @@ def _show_status_panel(key_prefix: str):
 
     # If process just finished, update state
     if cur_state.get("status") == "running" and not cur_running:
-        final = detect_completion()
+        final = _run_outcome()
         status = final or "failed"
         cur_state["status"] = status
         _save_state(cur_state)
@@ -1784,12 +1939,14 @@ def _show_status_panel(key_prefix: str):
     # Log — only show when running or freshly completed
     if cur_running or is_fresh_completion:
         with st.expander("\U0001f4dc Pipeline Log" + (" (live)" if cur_running else ""), expanded=cur_running):
-            st.text_area("", value=log_tail(80), height=250, disabled=True,
+            st.session_state[f"log_{key_prefix}"] = log_tail(80)
+            st.text_area("Pipeline log", height=250, disabled=True,
                          key=f"log_{key_prefix}", label_visibility="collapsed")
             log_c1, log_c2 = st.columns([1, 3])
-            if LOG_FILE.exists():
+            active_log = _active_log()[0]
+            if active_log.exists():
                 log_c1.download_button(
-                    "\u2b07 Full log", LOG_FILE.read_bytes(),
+                    "\u2b07 Full log", active_log.read_bytes(),
                     file_name="pipeline.log", key=f"dl_log_{key_prefix}",
                 )
 
@@ -1817,13 +1974,19 @@ def _show_status_panel(key_prefix: str):
                 unsafe_allow_html=True)
 
         if cur_running:
-            refresh_sec = st.select_slider(
+            slider_key = f"refresh_{key_prefix}"
+            # Both tabs have a slider; keep them on one shared value.
+            st.session_state[slider_key] = st.session_state.get("_refresh_sec", 5)
+            st.select_slider(
                 "Auto-refresh interval",
                 options=[2, 3, 5, 10, 30],
-                value=5, key=f"refresh_{key_prefix}",
+                key=slider_key,
+                on_change=lambda k=slider_key: st.session_state.update(
+                    _refresh_sec=st.session_state[k]),
             )
-            time.sleep(refresh_sec)
-            st.rerun()
+            # The rerun happens at the bottom of the script, after every tab
+            # has rendered.
+            st.session_state._pending_refresh_sec = st.session_state[slider_key]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1851,7 +2014,19 @@ def _validate_full(
     if not MAIN_NF.exists():
         issues.append("main.nf not found")
     if not st.session_state.accessions:
-        issues.append("No SRR accessions loaded")
+        issues.append("No SRR accessions loaded" if fastq_source == "Download from SRA"
+                      else "No sample IDs loaded")
+    elif fastq_source == "Download from SRA":
+        non_sra = [a for a in st.session_state.accessions if not re.fullmatch(r"[SED]RR\d+", a)]
+        if non_sra:
+            issues.append(
+                "SRA download requires SRR/ERR/DRR accessions; found non-SRA ID(s): "
+                + ", ".join(non_sra[:5])
+            )
+    bad_ids = st.session_state.get("_invalid_sample_ids") or []
+    if bad_ids:
+        issues.append("Sample IDs may only use letters, digits, '.', '_' and '-': "
+                      + ", ".join(bad_ids[:5]))
     if not st.session_state.meta_path:
         issues.append("No metadata uploaded")
     if no_aligner and not use_pseudo:
@@ -1896,7 +2071,7 @@ def _validate_full(
     # file-availability gate) is what lets that case be detected here.
     if not is_temposeq:
         if wants_strand and not use_strand:
-            warnings.append(f"RefSeq BED not found \u2014 strandedness skipped: {bed}")
+            warnings.append(f"Housekeeping BED not found \u2014 strandedness skipped: {hk_bed}")
         if wants_cov_hk and not use_cov_hk:
             warnings.append(f"Housekeeping BED not found \u2014 coverage skipped: {hk_bed}")
         if wants_cov_full and not use_cov_full:
@@ -1930,13 +2105,22 @@ with tab_full:
             horizontal=True, label_visibility="collapsed",
         )
 
+        # The FASTQ source radio renders below, so read its current value from state.
+        from_sra = st.session_state.get("fastq_source", "Download from SRA") == "Download from SRA"
+
+        def _is_sample_id(value: str) -> bool:
+            if from_sra:
+                return re.fullmatch(r"[SED]RR\d+", value) is not None
+            return validate_sample_id(value)
+
         if method == "Paste accessions":
-            raw = st.text_area("", height=120, placeholder="SRR29684827\nSRR29684828\n...")
+            raw = st.text_area("Accessions", height=120, placeholder="SRR29684827\nSRR29684828\n...",
+                               label_visibility="collapsed")
+            st.session_state._invalid_sample_ids = []
             if raw.strip():
-                valid = [a.strip() for a in raw.splitlines()
-                         if a.strip() and re.match(r"^[SED]RR\d+$", a.strip())]
-                invalid = [a.strip() for a in raw.splitlines()
-                           if a.strip() and not re.match(r"^[SED]RR\d+$", a.strip())]
+                entries = [a.strip() for a in raw.splitlines() if a.strip()]
+                valid = [a for a in entries if _is_sample_id(a)]
+                invalid = [a for a in entries if not _is_sample_id(a)]
                 st.session_state.accessions = valid
                 if invalid:
                     st.warning(f"Ignored: {', '.join(invalid)}")
@@ -1957,26 +2141,44 @@ with tab_full:
             mf = st.file_uploader("Upload metadata", type=["xlsx", "xls", "csv"], key="meta_full")
             if mf:
                 try:
-                    df = pd.read_csv(mf) if mf.name.endswith(".csv") else pd.read_excel(mf)
-                    srr_col = None
-                    for c in df.columns:
-                        if df[c].astype(str).str.match(r"^[SED]RR\d+$").any():
-                            srr_col = c
-                            break
-                    if srr_col:
-                        st.session_state.accessions = df[srr_col].dropna().astype(str).str.strip().tolist()
+                    suffix = Path(mf.name).suffix.lower()
+                    df = pd.read_csv(mf) if suffix == ".csv" else pd.read_excel(mf)
+                    sample_col = _guess_column(list(df.columns), "Sample_Name")
+                    if from_sra:
+                        # Prefer the sample column, else the first one holding accessions.
+                        ordered = ([sample_col] if sample_col else []) + list(df.columns)
+                        id_col = next(
+                            (c for c in ordered
+                             if df[c].dropna().astype(str).str.strip().str.fullmatch(r"[SED]RR\d+").any()),
+                            "",
+                        )
+                    else:
+                        id_col = sample_col
+                    values = ([v for v in df[id_col].dropna().astype(str).str.strip() if v]
+                              if id_col else [])
+                    ids = [v for v in values if _is_sample_id(v)]
+                    skipped = [v for v in values if not _is_sample_id(v)]
+                    st.session_state.accessions = ids
+                    st.session_state._invalid_sample_ids = [
+                        v for v in skipped if not validate_sample_id(v)
+                    ]
+                    if skipped:
+                        st.warning(f"Ignored: {', '.join(skipped[:20])}")
+                    if not id_col:
+                        st.warning("No SRR/ERR/DRR column found." if from_sra
+                                   else "No Sample_Name column found.")
                     Path(outdir).mkdir(parents=True, exist_ok=True)
                     # Save as-is — column mapping happens in DESeq2/DRomics tab
-                    if mf.name.endswith(".csv"):
+                    if suffix == ".csv":
                         mp = Path(outdir) / "metadata_input.csv"
                         df.to_csv(str(mp), index=False)
                     else:
-                        mp = Path(outdir) / "metadata_input.xlsx"
-                        mf.seek(0)
-                        mp.write_bytes(mf.read())
+                        mp = Path(outdir) / ("metadata_input.xls" if suffix == ".xls"
+                                             else "metadata_input.xlsx")
+                        mp.write_bytes(mf.getvalue())
                     st.session_state.meta_path = str(mp)
                     st.session_state.meta_df = df
-                    st.success(f"\u2714 {len(df)} rows, {len(st.session_state.accessions)} SRR IDs found")
+                    st.success(f"\u2714 {len(df)} rows, {len(ids)} sample IDs found")
                     with st.expander("Preview"):
                         st.dataframe(df.head(10), use_container_width=True, hide_index=True)
                 except Exception as e:
@@ -1984,7 +2186,7 @@ with tab_full:
 
         if st.session_state.accessions:
             n = len(st.session_state.accessions)
-            tags = "".join(f'<span class="tok">{a}</span>' for a in st.session_state.accessions[:20])
+            tags = "".join(f'<span class="tok">{esc(a)}</span>' for a in st.session_state.accessions[:20])
             if n > 20:
                 tags += f'<span class="tok">+{n - 20} more</span>'
             st.markdown(tags, unsafe_allow_html=True)
@@ -2058,8 +2260,8 @@ with tab_full:
                 horizontal=True, key="rna_metrics",
             )
             _rna_missing = []
-            if rna_metrics in ("RSeQC (strandedness)", "Both") and not _file_ok(bed):
-                _rna_missing.append("RefSeq BED")
+            if rna_metrics in ("RSeQC (strandedness)", "Both") and not _file_ok(hk_bed):
+                _rna_missing.append("housekeeping BED")
             if rna_metrics in ("Picard", "Both") and not _file_ok(refflat):
                 _rna_missing.append("refFlat")
             if _rna_missing:
@@ -2130,7 +2332,7 @@ with tab_full:
     wants_picard   = rna_metrics in ("Picard", "Both") and not no_aligner
     use_cov_hk   = wants_cov_hk and _file_ok(hk_bed)
     use_cov_full = wants_cov_full and _file_ok(bed)
-    use_strand   = wants_strand and _file_ok(bed)
+    use_strand   = wants_strand and _file_ok(hk_bed)
     use_picard   = wants_picard and _file_ok(refflat)
     pseudo_only  = no_aligner or (quant_tool == "Salmon pseudomap" and not use_fc and not use_salmon)
 
@@ -2152,9 +2354,9 @@ with tab_full:
         if not issues:
             st.markdown('<div class="box-info">\u2714 All checks passed</div>', unsafe_allow_html=True)
         for i in issues:
-            st.markdown(f'<div class="box-warn">\u26a0 {i}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="box-warn">\u26a0 {esc(i)}</div>', unsafe_allow_html=True)
         for w in warnings:
-            st.markdown(f'<div class="box-info">\u2139 {w}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="box-info">\u2139 {esc(w)}</div>', unsafe_allow_html=True)
 
         # ── Phase 1 Launch Button ──
         st.markdown("---")
@@ -2169,11 +2371,12 @@ with tab_full:
             acc_file = Path(outdir) / "accessions.txt"
             acc_file.write_text("\n".join(st.session_state.accessions) + "\n")
 
+            run_name = sanitize_run_name(run_name_full, add_timestamp=True)
             params = _build_params(
                 "full",
                 aligner=aligner, fastq_source=fastq_source,
                 fastq_dir_val=fastq_dir_val, trimmed_dir_val=trimmed_dir_val,
-                treatment=treatment, control=control, run_name=run_name_full,
+                treatment=treatment, control=control, run_name=run_name,
                 run_screen=run_screen, run_read_dist=run_read_dist,
                 run_qualimap=run_qualimap, use_fc=use_fc, use_salmon=use_salmon,
                 use_pseudo=use_pseudo, use_strand=use_strand, use_picard=use_picard,
@@ -2182,7 +2385,7 @@ with tab_full:
                 platform_temposeq=is_temposeq,
                 temposeq_manifest_path=temposeq_manifest_path,
             )
-            _launch_with_params(params, run_name_full, mode="full", phase="preprocess")
+            _launch_with_params(params, run_name, mode="full", phase="preprocess")
             st.success("\u2714 Phase 1 launched \u2014 preprocessing only (no DESeq2/DRomics yet)")
             time.sleep(1)
             st.rerun()
@@ -2250,10 +2453,7 @@ with tab_full:
 
         if not all_samples and _count_matrix_path:
             try:
-                # Auto-detect separator
-                first_line = _count_matrix_path.read_text().split("\n", 1)[0]
-                sep = "\t" if "\t" in first_line else ","
-                df_cm = pd.read_csv(_count_matrix_path, nrows=0, sep=sep)
+                df_cm = _read_count_table(_count_matrix_path, nrows=0)
                 all_samples = [
                     c for c in df_cm.columns
                     if c.lower() not in ("gene_id", "geneid", "transcript_id")
@@ -2262,7 +2462,7 @@ with tab_full:
                 pass
 
         if all_samples:
-            exclude_list = _show_qc_review(outlier_flags, all_samples, key_prefix="full", run_name=run_name_full)
+            exclude_list = _show_qc_review(outlier_flags, all_samples, key_prefix="full", run_name=state.get("run_name", ""))
             if exclude_list:
                 st.warning(f"Will exclude: **{', '.join(exclude_list)}**")
         else:
@@ -2298,7 +2498,7 @@ with tab_full:
             phase2_issues.append("No metadata file found")
 
         for i2 in phase2_issues:
-            st.markdown(f'<div class="box-warn">\u26a0 {i2}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="box-warn">\u26a0 {esc(i2)}</div>', unsafe_allow_html=True)
 
         if st.button(
             "\u27a1 Continue to Analysis (DESeq2 / DRomics)",
@@ -2315,9 +2515,13 @@ with tab_full:
             st.session_state._analysis_qc_run_id = None
             st.session_state._qc_valid = False
             st.session_state._qc_exclusions_set_for = ""
+            st.session_state.pop("_tab2_qc_runs", None)
+            st.session_state.pop("_tab2_analysis_runs", None)
             # Load metadata for chemical selection
             try:
-                _meta_df = pd.read_csv(meta_for_phase2)
+                _meta_df = (pd.read_excel(meta_for_phase2)
+                            if str(meta_for_phase2).lower().endswith((".xlsx", ".xls"))
+                            else pd.read_csv(meta_for_phase2))
                 st.session_state.meta_df = _meta_df
                 if "Treatment" in _meta_df.columns:
                     st.session_state.chemicals = sorted(_meta_df["Treatment"].unique().tolist())
@@ -2361,7 +2565,7 @@ with tab_analysis:
             _src = "Phase 1 pipeline" if st.session_state.get("_phase1_transferred") else "uploaded file"
             st.markdown(
                 f'<div class="box-info">\u2714 Count matrix loaded from {_src}: '
-                f'<code>{Path(st.session_state.count_matrix_path).name}</code></div>',
+                f'<code>{esc(Path(st.session_state.count_matrix_path).name)}</code></div>',
                 unsafe_allow_html=True)
             if st.button("\u21ba Load different count matrix", key="reset_counts"):
                 st.session_state.count_matrix_path = None
@@ -2372,6 +2576,8 @@ with tab_analysis:
                 st.session_state._qc_valid = False
                 st.session_state.exclude_samples = []
                 st.session_state._qc_exclusions_set_for = ""
+                st.session_state.pop("_tab2_qc_runs", None)
+                st.session_state.pop("_tab2_analysis_runs", None)
                 st.rerun()
         else:
             st.caption("Accepts: featureCounts output, gene_count_matrix.csv, .tsv, .xlsx")
@@ -2383,24 +2589,11 @@ with tab_analysis:
 
             if count_file:
                 try:
-                    fname = count_file.name
-                    if fname.endswith((".xlsx", ".xls")):
+                    if count_file.name.lower().endswith((".xlsx", ".xls")):
                         df_counts = pd.read_excel(count_file)
-                    elif fname.endswith((".out", ".tsv")):
-                        raw_text = count_file.read().decode(errors="replace")
-                        count_file.seek(0)
-                        lines = raw_text.splitlines()
-                        skip = sum(1 for l in lines if l.startswith("#"))
-                        from io import StringIO
-                        df_counts = pd.read_csv(StringIO("\n".join(lines[skip:])), sep="\t")
-                    elif fname.endswith(".csv"):
-                        df_counts = pd.read_csv(count_file)
                     else:
-                        raw_text = count_file.read().decode(errors="replace")
-                        count_file.seek(0)
-                        from io import StringIO
-                        sep = "\t" if "\t" in raw_text[:500] else ","
-                        df_counts = pd.read_csv(StringIO(raw_text), sep=sep, comment="#")
+                        raw_text = count_file.getvalue().decode("utf-8-sig", errors="replace")
+                        df_counts = _read_count_table(raw_text)
 
                     st.session_state.count_matrix_df = df_counts
                     Path(outdir).mkdir(parents=True, exist_ok=True)
@@ -2452,6 +2645,8 @@ with tab_analysis:
                 st.session_state._qc_valid = False
                 st.session_state.exclude_samples = []
                 st.session_state._qc_exclusions_set_for = ""
+                st.session_state.pop("_tab2_qc_runs", None)
+                st.session_state.pop("_tab2_analysis_runs", None)
                 st.rerun()
         else:
             st.caption("Upload your metadata file — you'll map columns in the next step")
@@ -2547,7 +2742,25 @@ with tab_analysis:
             ) and run_deseq2_here
 
         st.markdown('<p class="sec">\U0001f3f7 Run Name</p>', unsafe_allow_html=True)
-        run_name_analysis = _make_run_name(treatment_a, control_a)
+        def _file_mtime(path_str):
+            try:
+                return Path(path_str).stat().st_mtime_ns if path_str else 0
+            except OSError:
+                return 0
+
+        _cmp_sig = (
+            str(st.session_state.count_matrix_path or ""),
+            _file_mtime(st.session_state.count_matrix_path),
+            str(st.session_state.meta_path or ""),
+            _file_mtime(st.session_state.meta_path),
+            str(treatment_a or ""),
+            str(control_a or ""),
+        )
+        _qc_runs = st.session_state.setdefault("_tab2_qc_runs", {})
+        _analysis_runs = st.session_state.setdefault("_tab2_analysis_runs", {})
+        if _cmp_sig not in _qc_runs:
+            _qc_runs[_cmp_sig] = _make_run_name(treatment_a, control_a, add_timestamp=True)
+        run_name_analysis = _qc_runs[_cmp_sig]
         st.code(run_name_analysis, language=None)
 
     with dR:
@@ -2570,7 +2783,7 @@ with tab_analysis:
         if not a_issues:
             st.markdown('<div class="box-info">\u2714 Ready</div>', unsafe_allow_html=True)
         for i in a_issues:
-            st.markdown(f'<div class="box-warn">\u26a0 {i}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="box-warn">\u26a0 {esc(i)}</div>', unsafe_allow_html=True)
 
         # ── Step 1: QC Check (Layer 2 — PCA) ──
         st.markdown("---")
@@ -2604,8 +2817,10 @@ with tab_analysis:
                     "--treatment", treatment_a,
                     "--control",   control_a,
                     "--outdir",    str(_qc_outdir),
-                    "--read_thresh", str(st.session_state.read_thresh),
-                    "--mode",      "deseq2",
+                    "--read_thresh", str(_read_threshold(is_temposeq)),
+                    "--mode",      st.session_state.qc_mode,
+                    "--cpm_thresh", str(st.session_state.cpm_thresh),
+                    "--min_prop",  str(st.session_state.min_prop),
                 ]
 
                 with st.spinner(f"Running PCA outlier detection on {n_sub} samples..."):
@@ -2736,11 +2951,9 @@ with tab_analysis:
                 _align_samples = {s.get("sample", "") for s in _align_data.get("samples", [])}
                 # Check overlap with count matrix columns
                 _cm_path = Path(st.session_state.count_matrix_path)
-                _first_line = _cm_path.read_text().split("\n", 1)[0]
-                _sep = "\t" if "\t" in _first_line else ","
-                _cm_cols = set(pd.read_csv(_cm_path, nrows=0, sep=_sep).columns)
+                _cm_cols = _read_count_table(_cm_path, nrows=0).columns
                 # Only use alignment flags if >50% of alignment samples are in the count matrix
-                _overlap = _align_samples & _cm_cols
+                _overlap = match_sample_columns(_cm_cols, _align_samples)
                 if len(_overlap) > len(_align_samples) * 0.5:
                     analysis_flags["alignment"] = _align_data
                 else:
@@ -2755,9 +2968,10 @@ with tab_analysis:
         _relevant_samples = set()
         if st.session_state.meta_df is not None and "Treatment" in st.session_state.meta_df.columns:
             _meta = st.session_state.meta_df
-            _relevant = _meta[_meta["Treatment"].isin([treatment_a, control_a])]
+            _targets = {str(treatment_a).strip(), str(control_a).strip()}
+            _relevant = _meta[_meta["Treatment"].astype(str).str.strip().isin(_targets)]
             if "Sample_Name" in _relevant.columns:
-                _relevant_samples = set(_relevant["Sample_Name"].astype(str).tolist())
+                _relevant_samples = set(_relevant["Sample_Name"].astype(str).str.strip().tolist())
 
         # Build sample list from QC flags, filtered to relevant samples
         for layer_key in ("alignment", "pca"):
@@ -2771,15 +2985,14 @@ with tab_analysis:
         if not analysis_all_samples and st.session_state.count_matrix_path:
             try:
                 _cm_path = Path(st.session_state.count_matrix_path)
-                first_line = _cm_path.read_text().split("\n", 1)[0]
-                sep = "\t" if "\t" in first_line else ","
-                df_cm = pd.read_csv(_cm_path, nrows=0, sep=sep)
+                df_cm = _read_count_table(_cm_path, nrows=0)
                 all_cols = [
                     c for c in df_cm.columns
                     if c.lower() not in ("gene_id", "geneid", "transcript_id", "")
                 ]
                 if _relevant_samples:
-                    analysis_all_samples = [c for c in all_cols if c in _relevant_samples]
+                    analysis_all_samples = list(
+                        match_sample_columns(all_cols, sorted(_relevant_samples)))
                 else:
                     analysis_all_samples = all_cols
             except Exception:
@@ -2839,19 +3052,25 @@ with tab_analysis:
                 use_container_width=True, type="primary",
                 key="run_deseq2_only",
             ):
+                _launch_run = _make_run_name(treatment_a, control_a, add_timestamp=True)
                 params = _build_params(
                     "direct",
-                    treatment=treatment_a, control=control_a, run_name=run_name_analysis,
+                    treatment=treatment_a, control=control_a, run_name=_launch_run,
                     phase="analysis",
                     count_matrix=_analysis_counts,
                     exclude_samples=analysis_exclude,
+                    platform_temposeq=is_temposeq,
+                    temposeq_manifest_path=temposeq_manifest_path,
                 )
                 params["metadata"] = _analysis_meta
                 params["run_qc_only"] = False
                 params["run_deg"] = True
                 params["run_dromics"] = False
                 params["run_enrichment"] = run_enrichment_here
-                _launch_with_params(params, run_name_analysis, mode="direct", phase="analysis")
+                _launch_with_params(params, _launch_run, mode="direct", phase="analysis")
+                _prev = dict(_analysis_runs.get(_cmp_sig, {}))
+                _prev["deg"] = _launch_run
+                _analysis_runs[_cmp_sig] = _prev
                 st.session_state._qc_valid = False  # reset after launching analysis
                 st.success(
                     f"\u2714 DESeq2 launched "
@@ -2867,19 +3086,25 @@ with tab_analysis:
                 use_container_width=True, type="primary",
                 key="run_dromics_only",
             ):
+                _launch_run = _make_run_name(treatment_a, control_a, add_timestamp=True) + "_dromics"
                 params = _build_params(
                     "direct",
-                    treatment=treatment_a, control=control_a, run_name=run_name_analysis + "_dromics",
+                    treatment=treatment_a, control=control_a, run_name=_launch_run,
                     phase="analysis",
                     count_matrix=_analysis_counts,
                     exclude_samples=analysis_exclude,
+                    platform_temposeq=is_temposeq,
+                    temposeq_manifest_path=temposeq_manifest_path,
                 )
                 params["metadata"] = _analysis_meta
                 params["run_qc_only"] = False
                 params["run_deg"] = False
                 params["run_dromics"] = True
                 params["run_enrichment"] = False  # no DESeq2 output to enrich
-                _launch_with_params(params, run_name_analysis + "_dromics", mode="direct", phase="analysis")
+                _launch_with_params(params, _launch_run, mode="direct", phase="analysis")
+                _prev = dict(_analysis_runs.get(_cmp_sig, {}))
+                _prev["dromics"] = _launch_run
+                _analysis_runs[_cmp_sig] = _prev
                 st.session_state._qc_valid = False
                 st.success(
                     f"\u2714 DRomics launched "
@@ -2895,19 +3120,26 @@ with tab_analysis:
                 use_container_width=True,
                 key="run_both_analysis",
             ):
+                _launch_run = _make_run_name(treatment_a, control_a, add_timestamp=True)
                 params = _build_params(
                     "direct",
-                    treatment=treatment_a, control=control_a, run_name=run_name_analysis,
+                    treatment=treatment_a, control=control_a, run_name=_launch_run,
                     phase="analysis",
                     count_matrix=_analysis_counts,
                     exclude_samples=analysis_exclude,
+                    platform_temposeq=is_temposeq,
+                    temposeq_manifest_path=temposeq_manifest_path,
                 )
                 params["metadata"] = _analysis_meta
                 params["run_qc_only"] = False
                 params["run_deg"] = run_deseq2_here
                 params["run_dromics"] = run_dromics_here
                 params["run_enrichment"] = run_enrichment_here
-                _launch_with_params(params, run_name_analysis, mode="direct", phase="analysis")
+                _launch_with_params(params, _launch_run, mode="direct", phase="analysis")
+                _analysis_runs[_cmp_sig] = {
+                    **({"deg": _launch_run} if run_deseq2_here else {}),
+                    **({"dromics": _launch_run} if run_dromics_here else {}),
+                }
                 st.session_state._qc_valid = False
                 st.success(
                     f"\u2714 Analysis launched "
@@ -2923,172 +3155,53 @@ with tab_analysis:
         if run_deseq2_here and not run_enrichment_here:
             st.caption("\u2139 Pathway enrichment disabled \u2014 enable it in the Analysis Selection above.")
 
-    # ── Step 4: Inline Results — show analysis results right here ──────────
-    # Detect completed analysis run for the current comparison and show results
-    # inline without requiring the user to switch to the Results tab.
-    _analysis_run_dir = Path(outdir) / "runs" / run_name_analysis
-    _analysis_has_deg = (_analysis_run_dir / "deg_results" / "analysis_summary.json").exists()
-    _analysis_has_dromics = (_analysis_run_dir / "dromics_results" / "dromics_summary.json").exists()
-    _analysis_has_results = _analysis_has_deg or _analysis_has_dromics
+    # ── Step 4: Inline Results — isolated per launch/comparison ────────────
+    _runs_root = Path(outdir) / "runs"
+    _rec = dict(_analysis_runs.get(_cmp_sig) or {})
+    # Reload fallback: match the last launched run only if treatment/control and count matrix agree.
+    if not _rec:
+        _st_params_file = state.get("params_file")
+        _st_run = state.get("run_name")
+        if _st_run and _st_params_file and Path(_st_params_file).exists():
+            try:
+                _sp = json.loads(Path(_st_params_file).read_text())
+                if (
+                    str(_sp.get("treatment", "")) == str(treatment_a or "")
+                    and str(_sp.get("control", "")) == str(control_a or "")
+                    and str(_sp.get("count_matrix", "")) in (
+                        str(st.session_state.count_matrix_path or ""),
+                        str(_sub_counts_file),
+                    )
+                ):
+                    if _sp.get("run_deg"):
+                        _rec["deg"] = _st_run
+                    if _sp.get("run_dromics"):
+                        _rec["dromics"] = _st_run
+            except Exception:
+                pass
 
-    # Also check the _dromics variant run name (DRomics-only runs append "_dromics")
-    _dromics_run_dir = Path(outdir) / "runs" / (run_name_analysis + "_dromics")
-    if not _analysis_has_dromics and (_dromics_run_dir / "dromics_results" / "dromics_summary.json").exists():
-        _analysis_has_dromics = True
-        _dromics_results_dir = _dromics_run_dir
-    else:
-        _dromics_results_dir = _analysis_run_dir
+    _deg_run_name = _rec.get("deg")
+    _dr_run_name = _rec.get("dromics")
+    _analysis_run_dir = (_runs_root / _deg_run_name) if _deg_run_name else None
+    _dromics_results_dir = (_runs_root / _dr_run_name) if _dr_run_name else None
 
-    _analysis_has_results = _analysis_has_deg or _analysis_has_dromics
+    _analysis_has_deg = bool(_analysis_run_dir and (_analysis_run_dir / "deg_results" / "analysis_summary.json").exists())
+    _analysis_has_dromics = bool(_dromics_results_dir and (_dromics_results_dir / "dromics_results" / "dromics_summary.json").exists())
+    _primary_run_dir = _analysis_run_dir if _analysis_has_deg else _dromics_results_dir
 
-    if _analysis_has_results and not running:
+    # If both exist in separate folders, prefer the newer DRomics summary when comparing.
+    if _analysis_has_deg and _analysis_has_dromics and _dromics_results_dir != _analysis_run_dir:
+        _own_dr = _analysis_run_dir / "dromics_results" / "dromics_summary.json"
+        _sep_dr = _dromics_results_dir / "dromics_results" / "dromics_summary.json"
+        if _own_dr.exists() and _own_dr.stat().st_mtime > _sep_dr.stat().st_mtime:
+            _dromics_results_dir = _analysis_run_dir
+
+    if (_analysis_has_deg or _analysis_has_dromics) and _primary_run_dir and not running:
         st.markdown("---")
         st.markdown("### \U0001f4ca Step 4: Results")
 
-        # Show DESeq2 results inline
-        if _analysis_has_deg:
-            _inline_deg_dir = _analysis_run_dir / "deg_results"
-            _inline_summary = _inline_deg_dir / "analysis_summary.json"
-            if _inline_summary.exists():
-                st.markdown("#### DESeq2")
-                _s = json.loads(_inline_summary.read_text())
-                _n_samples = _jv(_s, "samples_analyzed")
-                _n_genes = _jv(_s, "total_genes")
-                _n_degs = _jv(_s, "sig_relaxed")
-                _n_up = _jv(_s, "upregulated")
-                _n_down = _jv(_s, "downregulated")
-
-                _mc = st.columns(5)
-                for _col, _val, _label in zip(_mc,
-                    [_n_samples, f"{_n_genes:,}", f"{_n_degs:,}", f"{_n_up:,}", f"{_n_down:,}"],
-                    ["Samples", "Genes Tested", "DEGs (FDR<0.05)", "\u2b06 Up", "\u2b07 Down"]):
-                    _col.markdown(
-                        f'<div class="metric-card"><div class="val">{_val}</div>'
-                        f'<div class="lab">{_label}</div></div>',
-                        unsafe_allow_html=True)
-
-                _pca_out = _jv(_s, "pca_outliers_flagged", 0)
-                _batch_cov = "Yes" if _jv(_s, "batch_as_covariate") else "No"
-                _batch_pca = "Yes" if _jv(_s, "batch_corrected_pca") else "No"
-                st.caption(
-                    f"Batch in design: {_batch_cov} \u00b7 "
-                    f"Batch-corrected PCA: {_batch_pca} \u00b7 "
-                    f"PCA outliers: {_pca_out}"
-                )
-
-                _pc, _vc = st.columns(2)
-                _pca_img = _inline_deg_dir / "Final_PCA_Plot.png"
-                _vol_img = _inline_deg_dir / "Volcano_Plot.png"
-                if _pca_img.exists():
-                    _pca_cap = "PCA \u2014 batch-corrected VST" if _jv(_s, "batch_corrected_pca") else "PCA \u2014 VST counts"
-                    _pc.image(str(_pca_img), caption=_pca_cap, use_container_width=True)
-                if _vol_img.exists():
-                    _vc.image(str(_vol_img), caption="Volcano Plot", use_container_width=True)
-
-                _sig_csv = _inline_deg_dir / "Custom_Filtered_DEGs.csv"
-                if _sig_csv.exists():
-                    with st.expander(f"\U0001f4ca Top DEGs ({min(30, _n_degs)} shown)", expanded=True):
-                        st.dataframe(pd.read_csv(_sig_csv).head(30), use_container_width=True, hide_index=True)
-                    _dl_cols = st.columns(4)
-                    for _dlc, _fname in zip(_dl_cols, ["All_Results.csv", "Custom_Filtered_DEGs.csv",
-                                                        "Upregulated_Genes.csv", "Downregulated_Genes.csv"]):
-                        _fp = _inline_deg_dir / _fname
-                        if _fp.exists():
-                            _dlc.download_button(
-                                f"\u2b07 {_fname.replace('_', ' ').replace('.csv', '')}",
-                                _fp.read_bytes(), file_name=_fname, mime="text/csv",
-                                key=f"inline_dl_{run_name_analysis}_{_fname}",
-                            )
-                st.divider()
-
-        # Show DRomics results inline
-        if _analysis_has_dromics:
-            _inline_dr_dir = _dromics_results_dir / "dromics_results"
-            _inline_dp = _inline_dr_dir / "dromics_summary.json"
-            if _inline_dp.exists():
-                st.markdown("#### DRomics / BMD")
-                _ds = json.loads(_inline_dp.read_text())
-                _n_genes_dr   = _jv(_ds, "total_genes_final")
-                _n_responsive = _jv(_ds, "genes_selected")
-                _n_models     = _jv(_ds, "models_fitted")
-
-                _metrics = [
-                    (f"{_n_genes_dr:,}",   "Genes Analyzed"),
-                    (f"{_n_responsive:,}", "Responsive Genes"),
-                    (f"{_n_models:,}",     "Models Fitted"),
-                ]
-                if _ds.get("bmd_performed") and _ds.get("bmd_summary"):
-                    _bms = _ds["bmd_summary"]
-                    _median_bmd = round(float(_jv(_bms, "median_bmd", 0)), 4)
-                    _metrics.append((f"{_median_bmd} \u03bcM", "Median Gene BMD"))
-                if _ds.get("tpod_performed") and _ds.get("tpod_summary"):
-                    _tpod_val = round(float(_jv(_ds["tpod_summary"], "tpod_value", 0)), 4)
-                    _metrics.append((f"{_tpod_val} \u03bcM", "tPOD (NTP 2018)"))
-
-                _mc2 = st.columns(len(_metrics))
-                for _col2, (_val2, _label2) in zip(_mc2, _metrics):
-                    _col2.markdown(
-                        f'<div class="metric-card"><div class="val">{_val2}</div>'
-                        f'<div class="lab">{_label2}</div></div>',
-                        unsafe_allow_html=True)
-
-                st.caption(
-                    f"Samples: {_jv(_ds, 'total_samples_final')} \u00b7 "
-                    f"Dose levels: {_jv(_ds, 'dose_levels')} \u00b7 "
-                    f"PCA outliers: {_jv(_ds, 'pca_outliers_flagged', 0)}"
-                )
-
-                # tPOD highlight
-                if _ds.get("tpod_performed") and _ds.get("tpod_summary"):
-                    _tpod = _ds["tpod_summary"]
-                    st.markdown(
-                        f'<div class="box-info" style="border-color:rgba(255,87,34,.4);background:rgba(255,87,34,.04)">'
-                        f'\U0001f3af <b>tPOD: '
-                        f'{round(float(_jv(_tpod, "tpod_value", 0)), 4)} \u03bcM</b> &nbsp;\u00b7&nbsp; '
-                        f'Pathway: <b>{_jv(_tpod, "tpod_pathway", "?")}</b> '
-                        f'({_jv(_tpod, "tpod_pathway_id", "")}) &nbsp;\u00b7&nbsp; '
-                        f'{_jv(_tpod, "tpod_n_genes", "?")} genes &nbsp;\u00b7&nbsp; '
-                        f'{_jv(_tpod, "tpod_coverage", "?")}% coverage</div>',
-                        unsafe_allow_html=True)
-
-                # Plots
-                _c1, _c2 = st.columns(2)
-                for _ci, _fname, _cap in [(_c1, "dose_response_curves.png", "Dose-Response Curves"),
-                                            (_c2, "bmd_distribution.png",    "BMD Distribution")]:
-                    _fp2 = _inline_dr_dir / _fname
-                    if _fp2.exists():
-                        _ci.image(str(_fp2), caption=_cap, use_container_width=True)
-
-                _pw_plot = _inline_dr_dir / "pathway_sensitivity.png"
-                _top25_img = _inline_dr_dir / "top25_sensitive_genes.png"
-                if _pw_plot.exists() or _top25_img.exists():
-                    _pc3, _pc4 = st.columns(2)
-                    if _pw_plot.exists():
-                        _pc3.image(str(_pw_plot), caption="Pathway Sensitivity",
-                                   use_container_width=True)
-                    if _top25_img.exists():
-                        _pc4.image(str(_top25_img), caption="Top 25 Sensitive Genes",
-                                   use_container_width=True)
-
-                # Downloads
-                _dr_dl_files = [
-                    "bmd_results.csv", "top50_sensitive_genes.csv",
-                    "dose_response_models.csv", "pathway_bmd_summary.csv",
-                ]
-                _dr_available = [f for f in _dr_dl_files if (_inline_dr_dir / f).exists()]
-                if _dr_available:
-                    _dr_dl_cols = st.columns(min(len(_dr_available), 4))
-                    for _di, _dfname in enumerate(_dr_available):
-                        _dfp = _inline_dr_dir / _dfname
-                        _dr_dl_cols[_di % 4].download_button(
-                            f"\u2b07 {_dfname.replace('_', ' ').replace('.csv', '')}",
-                            _dfp.read_bytes(), file_name=_dfname, mime="text/csv",
-                            key=f"inline_dr_dl_{run_name_analysis}_{_dfname}",
-                        )
-
-        st.caption(
-            "\U0001f4cb Full results with additional tables and plots are available in the **Results** tab."
-        )
+        display_results(_primary_run_dir, key_prefix="inline",
+                        dr_run_dir=_dromics_results_dir or _primary_run_dir)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -3103,10 +3216,20 @@ with tab_params:
         st.number_input("Relaxed FDR", min_value=0.01,  max_value=0.2, step=0.01, key="fdr_relaxed")
     with d2:
         st.number_input("log2FC threshold",   min_value=0.0, max_value=5.0, step=0.1, key="log2fc")
-        st.number_input("Min reads / sample", min_value=0,   step=100000, key="read_thresh")
+        st.number_input(
+            "Min reads / sample", min_value=0, step=100000, key="read_thresh",
+            help="TempO-Seq runs use 0 while this is left at the RNA-seq default.",
+        )
     with d3:
-        st.number_input("CPM threshold", value=1.0, min_value=0.0, step=0.1, key="cpm_thresh")
-        st.slider("Min proportion expressed", 0.0, 1.0, 0.75, 0.05, key="min_prop")
+        st.number_input("CPM threshold", min_value=0.0, step=0.1, key="cpm_thresh")
+        st.slider("Min proportion expressed", 0.0, 1.0, step=0.05, key="min_prop")
+    d4, d5 = st.columns(2)
+    with d4:
+        st.selectbox(
+            "DESeq2 design mode", ["auto", "pooled", "per_dose"], key="deseq2_design_mode",
+        )
+    with d5:
+        st.selectbox("QC grouping mode", ["auto", "dromics", "deseq2"], key="qc_mode")
 
     st.divider()
     st.markdown("#### Pathway Enrichment (ORA)")
@@ -3182,6 +3305,7 @@ with tab_params:
             help="auto = vst for n\u226530, rlog for n<30",
             key="dr_transfo",
         )
+        st.checkbox("Batch-adjust DRomics input", key="batch_adjust_dromics")
     with b3:
         st.number_input("BMD z-value", min_value=0.1, max_value=5.0, step=0.1, help="Signal-to-noise ratio threshold", key="dr_bmd_z")
         st.number_input("BMD x-value (%)", min_value=1.0, max_value=50.0, step=1.0, help="Percent change threshold", key="dr_bmd_x")
@@ -3237,6 +3361,11 @@ with tab_params:
             help="Auto-detected: included when msigdbr R package is installed. ~50 Hallmark and ~6,300 C2 curated gene sets.",
             key="use_msigdb",
         )
+        st.checkbox("Include MSigDB C2:CGP gene sets", key="include_c2_cgp")
+        st.selectbox(
+            "Pathway universe", ["measured", "genome"], key="pathway_universe",
+            help="Background used for pathway coverage: measured genes or the whole genome.",
+        )
         st.number_input(
             "Min pathway coverage for credible tPOD (%)",
             min_value=0.0, max_value=100.0, step=5.0,
@@ -3258,7 +3387,7 @@ with tab_params:
     ram  = f"{SYSTEM_RAM_GB:.0f}" if SYSTEM_RAM_GB > 0 else "?"
     st.markdown(f"""
 <div class="box-sys">
-System: {cpus} CPUs | {ram} GB RAM | Recommended: {RECOMMENDED_ALIGNER.upper()}<br><br>
+System: {cpus} CPUs | {ram} GB RAM | Recommended: {esc(RECOMMENDED_ALIGNER.upper())}<br><br>
 Download: 1 core \u00d7 3 parallel &nbsp;|&nbsp;
 Fastp: 1 core \u00d7 {max(1, cpus - 1)} parallel &nbsp;|&nbsp;
 STAR: {max(2, cpus // 2)} cores \u00d7 2 parallel &nbsp;|&nbsp;
@@ -3274,9 +3403,17 @@ Final: {cpus} cores
 with tab_results:
     st.markdown("#### Analysis Runs")
 
-    # Pipeline-level outputs
+    # Pipeline-level outputs (same candidate list as Phase 1 detection)
     multiqc_report = Path(outdir) / "multiqc" / "multiqc_report.html"
-    count_matrix_file = Path(outdir) / "counts" / "gene_count_matrix.csv"
+    count_matrix_file = next(
+        (cand for cand in (
+            Path(outdir) / "counts" / "gene_counts.csv",
+            Path(outdir) / "counts" / "gene_count_matrix.csv",
+            Path(outdir) / "counts" / "salmon_pseudo_gene_counts.csv",
+            Path(outdir) / "counts" / "salmon_counts_matrix.csv",
+        ) if cand.exists()),
+        Path(outdir) / "counts" / "gene_count_matrix.csv",
+    )
 
     if multiqc_report.exists() or count_matrix_file.exists():
         qc_cols = st.columns(3)
@@ -3288,7 +3425,7 @@ with tab_results:
         if count_matrix_file.exists():
             qc_cols[1].download_button(
                 "\u2b07 Count Matrix", count_matrix_file.read_bytes(),
-                file_name="gene_count_matrix.csv", mime="text/csv",
+                file_name=count_matrix_file.name, mime="text/csv",
             )
         timeline = Path(outdir) / "timeline.html"
         if timeline.exists():
@@ -3328,19 +3465,54 @@ with tab_results:
                 st.rerun()
         with rc4:
             if st.button("\U0001f5d1 Delete", use_container_width=True, key="delete_run"):
-                shutil.rmtree(runs[selected_idx]["path"])
-                st.session_state.show_results = False
-                st.success(f"Deleted: {runs[selected_idx]['name']}")
-                time.sleep(1)
+                st.session_state[f"confirm_delete_{runs[selected_idx]['name']}"] = True
+
+        _del_run = runs[selected_idx]
+        _confirm_key = f"confirm_delete_{_del_run['name']}"
+        if st.session_state.get(_confirm_key):
+            st.warning(f"Permanently delete run `{_del_run['name']}` and all its files?")
+            y_col, n_col, _ = st.columns([1, 1, 3])
+            if y_col.button("Yes, delete", key=f"yes_{_confirm_key}", type="primary"):
+                del st.session_state[_confirm_key]
+                if not is_safe_subpath(_del_run["path"], Path(outdir) / "runs"):
+                    st.error("Refusing to delete: the folder resolves outside the runs directory.")
+                elif running and state.get("run_name") == _del_run["name"]:
+                    st.error("This run is still active. Stop it before deleting.")
+                else:
+                    shutil.rmtree(_del_run["path"])
+                    st.session_state.show_results = False
+                    st.success(f"Deleted: {_del_run['name']}")
+                    time.sleep(1)
+                    st.rerun()
+            if n_col.button("Cancel", key=f"no_{_confirm_key}"):
+                del st.session_state[_confirm_key]
                 st.rerun()
 
         if st.session_state.show_results:
             selected_run = runs[selected_idx]
             st.markdown(
-                f'<div class="box-info">\U0001f4c1 Viewing: <b>{selected_run["name"]}</b> '
-                f'| {selected_run["mtime"]}</div>',
+                f'<div class="box-info">\U0001f4c1 Viewing: <b>{esc(selected_run["name"])}</b> '
+                f'| {esc(selected_run["mtime"])}</div>',
                 unsafe_allow_html=True,
             )
             display_results(selected_run["path"])
         else:
             st.info(f"Found {len(runs)} run(s). Select one and click **Load** to view.")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TAB 5: AOP EXPLORER (Generic Multi-Endpoint)
+# ═════════════════════════════════════════════════════════════════════════════
+
+with tab_aop:
+    render_aop_explorer_tab(outdir, PIPELINE_DIR, _process_env, list_runs(outdir))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  AUTO-REFRESH — last, so a running pipeline never blocks any tab from rendering
+# ═════════════════════════════════════════════════════════════════════════════
+
+_refresh_after = st.session_state.pop("_pending_refresh_sec", None)
+if _refresh_after:
+    time.sleep(_refresh_after)
+    st.rerun()

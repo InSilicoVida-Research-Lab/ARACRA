@@ -4,7 +4,7 @@ Five tiers, ordered by cost. Nothing here installs anything, touches
 `~/databases`, or writes outside `tests/.out/`.
 
 ```bash
-bash tests/run_tests.sh              # tiers 1-2   ~5 seconds
+bash tests/run_tests.sh              # tiers 1-2 + unit tests, seconds
 bash tests/run_tests.sh --solve      # + tier 3    ~2-5 minutes
 bash tests/run_tests.sh --fixture    # + tier 4    ~5 minutes
 bash tests/run_tests.sh --pathway    # + tier 5    ~1-2 minutes
@@ -31,7 +31,39 @@ The `.env` parity check is the useful one to keep: it parses the keys
 `aracra_star_app.py` reads and the keys `lib/aracra_common.sh` writes, and fails
 if they diverge. That class of bug is invisible until a user hits it.
 
-**This is the tier to put in CI.** It needs nothing but bash and Python.
+Parameter parity fails the run, not just reports, when:
+
+- `main.nf` passes a `--flag` to `run_qc_check.R`, `run_deseq2.R`,
+  `run_dromics.R` or `run_enrichment.R` that the script's `make_option()` list
+  does not define;
+- `_build_params()` emits a key with no `params.<key>` in `main.nf` or
+  `nextflow.config` (`run_star` is exempt as a legacy key);
+- the `dr_criterion` default is not `AICc` in `main.nf`, `run_dromics.R` and
+  the app.
+
+It also guards that `run_app.sh` binds `127.0.0.1` unless `--lan` is given,
+that `main.nf` never `deleteDir`s `ncbi/sra`, and that `run_dromics.R` does not
+index `f$fits[[`.
+
+**This tier and the unit tests are the ones to put in CI.** They need only bash
+and Python.
+
+## Python unit tests — `test_python_units.py`
+
+```bash
+python3 -m unittest discover -s tests -p "test_*.py" -v
+```
+
+`run_tests.sh` runs them after `01_static.sh`. They use the standard library's
+`unittest`; the `pandas` and `openpyxl` cases skip when those are missing.
+
+| area | covers |
+| ---- | ------ |
+| `parse_metadata.py` | CSV/TSV/XLSX, zero doses, unsafe sample IDs, the repository's `metadata_input.csv` |
+| `app_helpers.py` | sample IDs and names, run names, path containment, featureCounts detection, comparison subsets, run completion, PID check, HTML escaping |
+| `qc_outlier_check.py` | direction of each flag, near-empty wells, more than five Grubbs iterations |
+| TempO-Seq scripts | probe-name sanitizing, duplicate probes, multi-probe sums, zero assigned reads |
+| `INFER_STRANDEDNESS` | the shell block extracted from `main.nf`, run with a stub `infer_experiment.py` |
 
 ## Tier 2 — `02_preflight.sh` (seconds, no downloads)
 
@@ -46,6 +78,9 @@ a failed install — most often insufficient disk, or arm64 hardware that needs
 The most valuable check, because it tests the one thing about `setup.sh` that
 cannot be verified by reading it: whether the version-constrained solve actually
 resolves. Uses `--dry-run`, so it downloads no packages.
+
+It also solves the R/Bioconductor spec (`r-base`, DESeq2, edgeR, sva,
+`org.Hs.eg.db`) separately, so an R conflict is reported on its own.
 
 It solves the pinned spec *and* the unpinned fallback. If the pinned one fails
 you immediately know whether the version floors are the cause or the channels

@@ -18,9 +18,14 @@
 #        --outfile gene_counts.csv
 # =============================================================================
 
-import csv, argparse, sys, json
+import csv, argparse, re, sys, json
 from pathlib import Path
 from collections import defaultdict
+
+
+def normalize_probe_name(name):
+    """Same rule as parse_temposeq_manifest.py."""
+    return re.sub(r"\s+", "_", name.strip())
 
 
 def load_probe_mapping(mapping_path):
@@ -34,7 +39,7 @@ def load_probe_mapping(mapping_path):
         reader = csv.DictReader(fh, delimiter='\t')
         for row in reader:
             raw_probes.append({
-                'probe': row['probe_name'].strip(),
+                'probe': normalize_probe_name(row['probe_name']),
                 'symbol': row.get('gene_symbol', '').strip(),
                 'ensembl': row.get('ensembl_id', '').strip(),
                 'entrez': row.get('entrez_id', '').strip(),
@@ -104,12 +109,12 @@ def parse_idxstats(filepath):
     counts = {}
     with open(filepath) as fh:
         for line in fh:
-            parts = line.strip().split('\t')
+            parts = line.rstrip('\r\n').split('\t')
             if len(parts) < 4:
                 continue
             if parts[0] == '*':
                 continue
-            counts[parts[0]] = int(parts[2])
+            counts[normalize_probe_name(parts[0])] = int(parts[2])
     return counts
 
 
@@ -169,6 +174,16 @@ def aggregate_counts(mapping_path, counts_dir, outfile):
         print(f"  {sample}: {total_reads:,} reads → {assigned_reads:,} assigned "
               f"({pct}%) | {probes_hit} probes detected")
 
+    if not any(q['assigned_reads'] for q in sample_qc.values()):
+        print("ERROR: 0 reads map to any manifest probe in any sample. Check that "
+              "the manifest matches the probe set used to build the STAR index.",
+              file=sys.stderr)
+        sys.exit(1)
+    empty = [s for s, q in sample_qc.items() if not q['assigned_reads']]
+    if empty:
+        print(f"  WARNING: {len(empty)} sample(s) with 0 assigned reads: "
+              f"{', '.join(empty)}", file=sys.stderr)
+
     # Write count matrix
     all_genes = sorted(gene_counts.keys())
 
@@ -193,6 +208,10 @@ def aggregate_counts(mapping_path, counts_dir, outfile):
     if len(all_genes) - n_ensg > 0:
         syms = [g for g in all_genes if not g.startswith('ENSG')][:10]
         print(f"  Symbol examples:   {', '.join(syms)}")
+        pct_sym = 100 * (len(all_genes) - n_ensg) / len(all_genes)
+        print(f"  QC WARNING: {len(all_genes) - n_ensg} gene ID(s) ({pct_sym:.1f}%) "
+              f"are symbol-only; downstream ORA/pathway lookup will match them "
+              f"by symbol.", file=sys.stderr)
 
     print(f"Output: {outfile}")
 

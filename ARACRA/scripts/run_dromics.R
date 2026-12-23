@@ -49,11 +49,28 @@ option_list <- list(
                            "coverage-gated tPOD (a second method reported alongside the NTP",
                            "2018 one, not a replacement for it -- see pathway_credible in",
                            "tpod_methods). Does not affect the primary NTP 2018 tPOD.")),
+  make_option("--cpm_thresh",          type = "double",   default = 1.0,
+              help = "Minimum CPM per gene in at least min_prop of a dose group"),
+  make_option("--min_prop",            type = "double",   default = 0.75,
+              help = "Minimum proportion of samples in a dose group meeting cpm_thresh"),
   make_option("--read_thresh",         type = "integer",  default = 0L,
-              help = "Min total reads per sample (0=disabled; default 0 for TempO-Seq compatibility)")
+              help = "Min total reads per sample (0=disabled; default 0 for TempO-Seq compatibility)"),
+  make_option("--use_msigdb",          type = "logical",  default = TRUE,
+              help = "Include MSigDB collections (Hallmark + C2) in pathway tPOD"),
+  make_option("--include_c2_cgp",      type = "logical",  default = FALSE,
+              help = "Include MSigDB C2:CGP perturbation sets in pathway tPOD (default FALSE)"),
+  make_option("--pathway_universe",    type = "character", default = "measured",
+              help = "Pathway size denominator: 'measured' (genes present in the input count matrix/panel) or 'genome'"),
+  make_option("--batch_adjust",        type = "logical",  default = FALSE,
+              help = "Apply VST + limma::removeBatchEffect before DRomics continuousomicdata()"),
+  make_option("--n_cores",             type = "integer",  default = 0L,
+              help = "CPU cores for parallel bootstrap (0 = auto-detect)")
 )
 
 opt <- parse_args(OptionParser(option_list = option_list))
+if (!(opt$pathway_universe %in% c("measured", "genome"))) {
+  stop("Invalid --pathway_universe '", opt$pathway_universe, "'. Must be 'measured' or 'genome'.")
+}
 
 # Source shared utilities
 script_dir <- dirname(sub("--file=", "", grep("--file=", commandArgs(FALSE), value = TRUE)))
@@ -114,26 +131,39 @@ cat("Control:  ", opt$control, "\n\n")
 # ── Load & prepare ─────────────────────────────────────────────────────────────
 counts_mat    <- read_count_matrix(opt$counts)
 metadata_full <- load_metadata(opt$metadata)
-rownames(metadata_full) <- metadata_full$Sample_Name
+metadata_full <- validate_metadata_columns(metadata_full, require_dose = TRUE)
 
-meta_sub <- metadata_full %>%
-  filter(Treatment %in% c(opt$treatment, opt$control)) %>%
-  mutate(
-    dose_numeric = if_else(Type == "control", 0, as.numeric(as.character(Dose))),
-    dose_group   = paste0("dose_", dose_numeric),
-    condition    = if_else(Type == "control", "Control",
-                           paste0("Dose_", as.character(Dose)))
-  )
+trt_name  <- trimws(as.character(opt$treatment))
+ctrl_name <- trimws(as.character(opt$control))
+
+meta_sub <- metadata_full[metadata_full$Treatment %in% c(trt_name, ctrl_name), , drop = FALSE]
+if (nrow(meta_sub) == 0) {
+  stop("No metadata rows matched treatment='", trt_name, "' or control='", ctrl_name, "'.")
+}
+
+is_ctrl <- classify_control(meta_sub, ctrl_name)
+meta_sub$dose_numeric <- ifelse(is_ctrl, 0, suppressWarnings(as.numeric(as.character(meta_sub$Dose))))
+if (any(is.na(meta_sub$dose_numeric))) {
+  stop("Non-numeric or missing Dose values found for treated samples in DRomics metadata.")
+}
+meta_sub$dose_group <- paste0("dose_", meta_sub$dose_numeric)
+meta_sub$condition  <- ifelse(is_ctrl, "Control", paste0("Dose_", as.character(meta_sub$Dose)))
+rownames(meta_sub)  <- meta_sub$Sample_Name
 
 # ── Step 1: align & filter on RAW counts ──────────────────────────────────────
 aligned  <- align_samples(counts_mat, meta_sub, opt$exclude_samples)
-filtered <- filter_samples_and_genes(aligned$counts, aligned$meta,
-                                      read_thresh = opt$read_thresh,
-                                      group_col = "dose_group")
+filtered <- filter_samples_and_genes(
+  aligned$counts, aligned$meta,
+  read_thresh = opt$read_thresh,
+  group_col   = "dose_group",
+  cpm_thresh  = opt$cpm_thresh,
+  min_prop    = opt$min_prop
+)
 
 # ── Step 2: batch correction FOR PCA VISUALISATION ONLY ───────────────────────
 # bc$counts must NEVER be passed to DRomics.
-# RNAseqdata() expects raw integer counts and applies VST/rlog internally.
+# RNAseqdata() expects raw integer counts and applies VST/rlog internally
+# (unless --batch_adjust TRUE requests VST + limma::removeBatchEffect -> continuousomicdata).
 has_batch           <- "Batch" %in% colnames(filtered$meta) &&
                         nlevels(as.factor(filtered$meta$Batch)) > 1
 batch_corrected_pca <- FALSE
@@ -143,14 +173,22 @@ if (has_batch) {
                                 group_col = "dose_group")
   batch_corrected_pca <- bc$corrected
   # PCA outlier detection on batch-corrected data (visualisation clarity only)
-  pca_result <- detect_pca_outliers(bc$counts, filtered$meta, opt$outdir,
-                                     group_col = "condition")
-  cat("Note: PCA used batch-corrected counts for visualisation only.\n")
-  cat("DRomics will receive RAW counts.\n\n")
+  pca_result <- detect_pca_outliers(
+    bc$counts, filtered$meta, opt$outdir,
+    group_col       = "condition",
+    batch_corrected = batch_corrected_pca
+  )
+  if (batch_corrected_pca) {
+    cat("Note: PCA used batch-corrected counts for visualisation only.\n")
+    cat("DRomics will receive RAW counts (or VST+limma if --batch_adjust TRUE).\n\n")
+  }
 } else {
   # No batch — PCA on raw counts directly
-  pca_result <- detect_pca_outliers(filtered$counts, filtered$meta, opt$outdir,
-                                     group_col = "condition")
+  pca_result <- detect_pca_outliers(
+    filtered$counts, filtered$meta, opt$outdir,
+    group_col       = "condition",
+    batch_corrected = FALSE
+  )
 }
 
 # ── Step 3: RAW counts → DRomics ──────────────────────────────────────────────
@@ -160,15 +198,31 @@ final_meta   <- filtered$meta
 cat("Final:", ncol(final_counts), "samples |", nrow(final_counts), "genes\n")
 cat("Doses:", paste(sort(unique(final_meta$dose_numeric)), collapse = ", "), "\n")
 cat("Confirming: DRomics input is RAW counts (", nrow(final_counts), "genes x",
-    ncol(final_counts), "samples)\n")
-cat("DRomics will apply its own VST/rlog transformation internally.\n\n")
+    ncol(final_counts), "samples)\n\n")
 
 # Gene symbol mapping
 gene_ids     <- rownames(final_counts)
 gene_symbols <- resolve_gene_symbols(gene_ids, count_matrix = counts_mat)
-gene_map     <- data.frame(ensembl_id  = gene_ids,
-                            gene_symbol = gene_symbols,
-                            stringsAsFactors = FALSE)
+mapped_ens   <- gene_ids
+non_ensg_all <- !grepl("^ENSG", gene_ids)
+if (any(non_ensg_all) && requireNamespace("AnnotationDbi", quietly = TRUE) &&
+    requireNamespace("org.Hs.eg.db", quietly = TRUE)) {
+  sym_map_all <- tryCatch(
+    AnnotationDbi::mapIds(org.Hs.eg.db::org.Hs.eg.db,
+                          keys = unique(gene_ids[non_ensg_all]),
+                          column = "ENSEMBL", keytype = "SYMBOL", multiVals = "first"),
+    error = function(e) NULL
+  )
+  if (!is.null(sym_map_all)) {
+    hit_m <- sym_map_all[gene_ids[non_ensg_all]]
+    mapped_ens[non_ensg_all] <- ifelse(!is.na(hit_m) & nzchar(hit_m), as.character(hit_m), gene_ids[non_ensg_all])
+  }
+}
+gene_map     <- data.frame(ensembl_id        = gene_ids,
+                           mapped_ensembl_id = mapped_ens,
+                           gene_symbol       = gene_symbols,
+                           stringsAsFactors  = FALSE)
+write.csv(gene_map, file.path(opt$outdir, "tested_genes.csv"), row.names = FALSE)
 
 # ── DRomics ────────────────────────────────────────────────────────────────────
 # Verify sample ordering is consistent between counts and metadata
@@ -180,23 +234,57 @@ samp_names <- rownames(final_meta)
 
 cat("dose_vec length:", length(dose_vec), "| ncol:", ncol(final_counts), "\n")
 stopifnot(length(dose_vec) == ncol(final_counts))
-
-dromics_data <- formatdata4DRomics(signalmatrix = final_counts,
-                                    dose = dose_vec, samplenames = samp_names)
-
-# Auto-select transformation based on sample count (30 is DESeq2's own threshold)
-transfo <- if (opt$transfo_method == "auto") {
-  if (ncol(final_counts) < 30) "rlog" else "vst"
-} else {
-  opt$transfo_method
-}
-cat("Transformation:", transfo, "\n")
 cat("Selection method:", opt$select_method, "\n")
 
-# RNAseqdata() applies VST/rlog to RAW counts internally
-o <- RNAseqdata(file = dromics_data, check = TRUE,
-                transfo.method = transfo, transfo.blind = TRUE,
-                round.counts = FALSE)
+batch_adjusted_dromics <- FALSE
+o <- NULL
+
+if (isTRUE(opt$batch_adjust) && has_batch) {
+  batch_chk <- check_batch_confounding(final_meta, "dose_group")
+  if (!batch_chk$usable) {
+    warning(sprintf(
+      "Cannot apply limma::removeBatchEffect for DRomics: %s — falling back to unadjusted RNAseqdata()",
+      batch_chk$reason
+    ))
+  } else if (!requireNamespace("limma", quietly = TRUE)) {
+    warning("limma package not installed — cannot apply --batch_adjust; falling back to unadjusted RNAseqdata()")
+  } else {
+    cat("Applying VST + limma::removeBatchEffect() -> DRomics::continuousomicdata()...\n")
+    o_adj <- tryCatch({
+      dds_vst <- DESeqDataSetFromMatrix(countData = final_counts, colData = final_meta, design = ~1)
+      vst_mat <- assay(safe_vst(dds_vst, blind = TRUE))
+      design_dose <- model.matrix(~ factor(dose_vec))
+      adj_mat <- limma::removeBatchEffect(vst_mat, batch = factor(final_meta$Batch), design = design_dose)
+      cont_df <- formatdata4DRomics(signalmatrix = adj_mat, dose = dose_vec, samplenames = samp_names)
+      DRomics::continuousomicdata(file = cont_df, check = TRUE)
+    }, error = function(e) {
+      warning("DRomics batch adjustment failed: ", conditionMessage(e),
+              " — falling back to unadjusted RNAseqdata()")
+      NULL
+    })
+    if (!is.null(o_adj)) {
+      o <- o_adj
+      batch_adjusted_dromics <- TRUE
+      cat("DRomics batch-adjusted continuousomicdata created successfully.\n")
+    }
+  }
+}
+
+if (is.null(o)) {
+  dromics_data <- formatdata4DRomics(signalmatrix = final_counts,
+                                      dose = dose_vec, samplenames = samp_names)
+  # Auto-select transformation based on sample count (30 is DESeq2's own threshold)
+  transfo <- if (opt$transfo_method == "auto") {
+    if (ncol(final_counts) < 30) "rlog" else "vst"
+  } else {
+    opt$transfo_method
+  }
+  cat("Transformation:", transfo, "\n")
+  # RNAseqdata() applies VST/rlog to RAW counts internally
+  o <- RNAseqdata(file = dromics_data, check = TRUE,
+                  transfo.method = transfo, transfo.blind = TRUE,
+                  round.counts = FALSE)
+}
 
 png(file.path(opt$outdir, "DRomics_QC.png"),  width = 800, height = 600); plot(o);             dev.off()
 png(file.path(opt$outdir, "DRomics_PCA.png"), width = 800, height = 600); PCAdataplot(o, label = TRUE); dev.off()
@@ -247,7 +335,11 @@ if (n_selected > 0) {
   )
   write.csv(sel_df, file.path(opt$outdir, "selected_responding_genes.csv"), row.names = FALSE)
 
-  n_cores <- max(1, parallel::detectCores() - 1)
+  n_cores <- if (!is.null(opt$n_cores) && !is.na(opt$n_cores) && opt$n_cores > 0L) {
+    as.integer(opt$n_cores)
+  } else {
+    max(1L, parallel::detectCores() - 1L)
+  }
 
   # Deliberately serial (parallel = "no"), not "snow": drcfit()'s PSOCK
   # cluster workers are fresh R processes that reload DRomics unpatched, so
@@ -339,30 +431,66 @@ if (n_selected > 0) {
     cat("  Genes with R² >= 0.5:", model_quality_summary$pct_R2_above_0.5, "%\n")
     cat("  Genes with SNR >= 2:", model_quality_summary$pct_SNR_above_2, "%\n")
 
-    # ── Relabel ENSG IDs with gene symbols before the DRomics default plot ──
-    # This keeps the correct parametric curves while showing gene names
-    rownames(o$data) <- ifelse(
-      !is.na(gene_map$gene_symbol[match(rownames(o$data), gene_map$ensembl_id)]) &
-        nchar(gene_map$gene_symbol[match(rownames(o$data), gene_map$ensembl_id)]) > 0,
-      gene_map$gene_symbol[match(rownames(o$data), gene_map$ensembl_id)],
-      rownames(o$data)
-    )
-    # Also update f so plot() uses the new labels
-    # IMPORTANT: preserve ENSEMBL→symbol mapping BEFORE overwriting $id,
-    # so pathway-level tPOD can map BMD gene IDs back to ENSEMBL.
-    symbol_to_ensembl <- setNames(gene_map$ensembl_id, gene_map$gene_symbol)
-    fitres_original_ids <- f$fitres$id  # preserve ENSEMBL IDs before overwriting
-    f$fitres$id <- gene_map$gene_symbol[match(f$fitres$id, gene_map$ensembl_id)]
-    f$fitres$id[is.na(f$fitres$id)] <- fitres_original_ids[is.na(f$fitres$id)]
+    # ── Keep unique original IDs (ensembl_id) everywhere in o$data and f$fitres ──
+    # NEVER overwrite rownames(o$data) or f$fitres$id with gene symbols (symbols
+    # are not 1:1 with Ensembl IDs). gene_symbol is kept strictly as a display column.
+
+    # Helper to evaluate DRomics' 5 parametric models directly on dose x
+    .eval_dromics_curve <- function(fit_row, x) {
+      mdl <- as.character(fit_row$model[1])
+      b   <- as.numeric(fit_row$b[1])
+      c_p <- if ("c" %in% colnames(fit_row)) as.numeric(fit_row$c[1]) else NA_real_
+      d   <- as.numeric(fit_row$d[1])
+      e   <- if ("e" %in% colnames(fit_row)) as.numeric(fit_row$e[1]) else NA_real_
+      f_p <- if ("f" %in% colnames(fit_row)) as.numeric(fit_row$f[1]) else NA_real_
+
+      y <- switch(mdl,
+        "linear" = {
+          if (is.na(d) || is.na(b)) return(NULL)
+          d + b * x
+        },
+        "exponential" = {
+          if (is.na(d) || is.na(b) || is.na(e) || e == 0) return(NULL)
+          d + b * (exp(x / e) - 1)
+        },
+        "Hill" = {
+          if (is.na(c_p) || is.na(d) || is.na(e) || e <= 0 || is.na(b)) return(NULL)
+          out <- c_p + (d - c_p) / (1 + (x / e)^b)
+          out[x == 0] <- d
+          out
+        },
+        "Gauss-probit" = {
+          if (is.na(b) || b == 0 || is.na(d) || is.na(e)) return(NULL)
+          c_val <- if (is.na(c_p)) d else c_p
+          f_val <- if (is.na(f_p)) 0 else f_p
+          z <- (x - e) / b
+          f_val * exp(-0.5 * z^2) + d + (c_val - d) * pnorm(z)
+        },
+        "log-Gauss-probit" = {
+          if (is.na(b) || b == 0 || is.na(d) || is.na(e) || e <= 0) return(NULL)
+          c_val <- if (is.na(c_p)) d else c_p
+          f_val <- if (is.na(f_p)) 0 else f_p
+          out <- rep(d, length(x))
+          pos <- x > 0
+          if (any(pos)) {
+            z <- (log(x[pos]) - log(e)) / b
+            out[pos] <- f_val * exp(-0.5 * z^2) + d + (c_val - d) * pnorm(z)
+          }
+          out
+        },
+        NULL
+      )
+      if (is.null(y) || length(y) != length(x) || !all(is.finite(y))) return(NULL)
+      y
+    }
 
     # ── Publishable dose-response plot ──────────────────────────────────────
-    # Strategy: extract fitted curves from DRomics internal model objects
-    # (f$fits), predict on a linear dose grid from 0→max, plot with
-    # gene symbol labels on a linear x-axis.
+    # Evaluate DRomics' 5 parametric models directly from f$fitres parameters on
+    # a linear dose grid from 0 -> max; display gene_symbol in facet titles while
+    # indexing o$data by unique f$fitres$id. Fall back to DRomics::curvesplot().
     cat("Generating publishable dose-response plot...\n")
 
-    # Save DRomics default as reference (now with gene symbols)
-    # Use linear dose scale so dose=0 (controls) are visible
+    # Save DRomics default plot as reference (linear dose scale so dose=0 is visible)
     png(file.path(opt$outdir, "dose_response_curves_dromics.png"),
         width = 1200, height = 800)
     plot(f, items = min(12, n_fitted), dose_log_transfo = FALSE); dev.off()
@@ -372,18 +500,25 @@ if (n_selected > 0) {
       dose_raw     <- final_meta$dose_numeric
 
       n_plot      <- min(12, n_fitted)
-      plot_ids    <- f$fitres$id[1:n_plot]
-      plot_models <- f$fitres$model[1:n_plot]
-      plot_trends <- if ("trend" %in% colnames(f$fitres)) f$fitres$trend[1:n_plot] else rep("", n_plot)
+      plot_ids    <- as.character(f$fitres$id[seq_len(n_plot)])
+      plot_syms   <- as.character(f$fitres$gene_symbol[seq_len(n_plot)])
+      plot_models <- as.character(f$fitres$model[seq_len(n_plot)])
+      plot_trends <- if ("trend" %in% colnames(f$fitres)) as.character(f$fitres$trend[seq_len(n_plot)]) else rep("", n_plot)
+
+      # Build unique display labels (disambiguate duplicate symbols with ID)
+      base_disp <- ifelse(!is.na(plot_syms) & nzchar(plot_syms), plot_syms, plot_ids)
+      dup_disp  <- duplicated(base_disp) | duplicated(base_disp, fromLast = TRUE)
+      disp_name <- ifelse(dup_disp, paste0(base_disp, " [", plot_ids, "]"), base_disp)
+      trend_sfx <- ifelse(!is.na(plot_trends) & nzchar(plot_trends), paste0(", ", plot_trends), "")
+      facet_lbl <- paste0(disp_name, " (", plot_models, trend_sfx, ")")
 
       # ── Observation data on linear dose scale ──
       obs_list <- list()
       for (k in seq_len(n_plot)) {
         gid <- plot_ids[k]
         if (!(gid %in% rownames(transfo_data))) next
-        trend_txt <- if (nchar(plot_trends[k]) > 0) paste0(", ", plot_trends[k]) else ""
         obs_list[[k]] <- data.frame(
-          gene_label = paste0(gid, " (", plot_models[k], trend_txt, ")"),
+          gene_label = facet_lbl[k],
           dose       = dose_raw,
           signal     = as.numeric(transfo_data[gid, ]),
           is_control = (dose_raw == 0),
@@ -393,48 +528,35 @@ if (n_selected > 0) {
       obs_data <- do.call(rbind, obs_list)
       obs_data$gene_label <- factor(obs_data$gene_label, levels = unique(obs_data$gene_label))
 
-      # ── Extract fitted curves from DRomics model objects ──
-      dose_min <- min(dose_raw[dose_raw > 0])
-      dose_max <- max(dose_raw)
-      # Linear dose grid from near-0 to max (500 points for smooth curves)
-      dose_grid_nz <- seq(dose_min / 5, dose_max * 1.02, length.out = 500)
-      # DRomics models work on log(dose), so compute log-dose grid
-      log_dose_grid <- log(dose_grid_nz)
+      # ── Evaluate fitted parametric curves directly on dose x ──
+      dose_min  <- min(dose_raw[dose_raw > 0])
+      dose_max  <- max(dose_raw)
+      dose_grid <- c(0, seq(dose_min / 5, dose_max * 1.02, length.out = 500))
 
       curve_list <- list()
       for (k in seq_len(n_plot)) {
-        gid   <- plot_ids[k]
-        model <- as.character(plot_models[k])
-        trend_txt <- if (nchar(plot_trends[k]) > 0) paste0(", ", plot_trends[k]) else ""
-
-        pred_y <- tryCatch({
-          # f$fits is a list of model objects (nls or lm)
-          # DRomics models use 'x' as the predictor (= log(dose))
-          fit_obj <- f$fits[[k]]
-          predict(fit_obj, newdata = data.frame(x = log_dose_grid))
-        }, error = function(e) NULL)
-
-        if (!is.null(pred_y) && length(pred_y) == length(dose_grid_nz)) {
-          # Extrapolate to dose=0 using the value at lowest prediction point
-          y_at_zero <- pred_y[1]  # value at dose_min/5
-
+        pred_y <- tryCatch(
+          .eval_dromics_curve(f$fitres[k, , drop = FALSE], dose_grid),
+          error = function(e) NULL
+        )
+        if (!is.null(pred_y)) {
           curve_list[[k]] <- data.frame(
-            gene_label = paste0(gid, " (", model, trend_txt, ")"),
-            dose       = c(0, dose_grid_nz),
-            signal     = c(y_at_zero, pred_y),
+            gene_label = facet_lbl[k],
+            dose       = dose_grid,
+            signal     = pred_y,
             stringsAsFactors = FALSE
           )
         }
       }
 
       has_curves <- !sapply(curve_list, is.null)
-      if (any(has_curves)) {
-        curve_data <- do.call(rbind, curve_list[has_curves])
-        curve_data$gene_label <- factor(curve_data$gene_label,
-                                         levels = levels(obs_data$gene_label))
-      } else {
-        curve_data <- NULL
+      if (!any(has_curves)) {
+        stop("Parametric curve evaluation produced no finite curves; falling back to DRomics::curvesplot()")
       }
+
+      curve_data <- do.call(rbind, curve_list[has_curves])
+      curve_data$gene_label <- factor(curve_data$gene_label,
+                                       levels = levels(obs_data$gene_label))
 
       # ── Build plot ──
       dose_breaks <- sort(unique(c(0, dose_raw[dose_raw > 0])))
@@ -447,21 +569,9 @@ if (n_selected > 0) {
                    position = position_jitter(width = jitter_w, seed = 42)) +
         scale_shape_manual(values = c("TRUE" = 1, "FALSE" = 16),
                            labels = c("TRUE" = "Control", "FALSE" = "Treated"),
-                           name = NULL)
-
-      if (!is.null(curve_data) && nrow(curve_data) > 0) {
-        p_dr <- p_dr +
-          geom_line(data = curve_data, aes(x = dose, y = signal),
-                    color = "#cc0000", linewidth = 0.9)
-      } else {
-        # Fallback: smooth curve through data
-        p_dr <- p_dr +
-          geom_smooth(data = obs_data, aes(x = dose, y = signal),
-                      method = "loess", formula = y ~ x, se = FALSE,
-                      color = "#cc0000", linewidth = 0.8, span = 0.75)
-      }
-
-      p_dr <- p_dr +
+                           name = NULL) +
+        geom_line(data = curve_data, aes(x = dose, y = signal),
+                  color = "#cc0000", linewidth = 0.9) +
         facet_wrap(~gene_label, scales = "free_y", ncol = 4) +
         scale_x_continuous(breaks = dose_breaks, labels = dose_breaks,
                            expand = expansion(mult = c(0.02, 0.05))) +
@@ -470,7 +580,7 @@ if (n_selected > 0) {
           y = "Normalized Expression (VST/rlog)",
           title = paste("Dose-Response Curves \u2014", opt$treatment),
           subtitle = paste0(n_selected, " responsive genes (FDR<", opt$fdr,
-                            ") | top ", n_plot, " shown")
+                            ") | top ", n_plot, " parametric fits shown")
         ) +
         theme_bw(base_size = 11) +
         theme(
@@ -485,22 +595,43 @@ if (n_selected > 0) {
 
       ggsave(file.path(opt$outdir, "dose_response_curves.png"), p_dr,
              width = 14, height = max(6, 3.5 * ceiling(n_plot / 4)), dpi = 300)
-      cat("Publishable dose-response plot saved (linear axis from 0)\n")
+      cat("Publishable dose-response plot saved (parametric fits on linear axis from 0)\n")
 
     }, error = function(e) {
-      cat("Custom plot failed:", e$message, "\n")
-      cat("Falling back to DRomics default plot\n")
-      file.copy(file.path(opt$outdir, "dose_response_curves_dromics.png"),
-                file.path(opt$outdir, "dose_response_curves.png"),
-                overwrite = TRUE)
+      cat("Custom parametric plot failed:", conditionMessage(e), "\n")
+      cat("Falling back to DRomics::curvesplot()...\n")
+      fb_ok <- tryCatch({
+        n_fb <- min(12, n_fitted)
+        p_fb <- DRomics::curvesplot(
+          f$fitres[seq_len(n_fb), , drop = FALSE],
+          xmax = max(final_meta$dose_numeric),
+          dose_log_transfo = FALSE
+        ) +
+          labs(
+            title = paste("Dose-Response Curves \u2014", opt$treatment),
+            subtitle = paste0("DRomics parametric curves (top ", n_fb, ")")
+          )
+        ggsave(file.path(opt$outdir, "dose_response_curves.png"), p_fb,
+               width = 12, height = 7, dpi = 300)
+        TRUE
+      }, error = function(e2) {
+        cat("DRomics::curvesplot() fallback failed:", conditionMessage(e2), "\n")
+        FALSE
+      })
+      if (!isTRUE(fb_ok)) {
+        cat("Copying DRomics default plot to dose_response_curves.png\n")
+        file.copy(file.path(opt$outdir, "dose_response_curves_dromics.png"),
+                  file.path(opt$outdir, "dose_response_curves.png"),
+                  overwrite = TRUE)
+      }
     })
 
     # ── Model fit summary table (with quality metrics) ─────────────────────
     model_summary <- merge(
       f$fitres[, intersect(c("id", "gene_symbol", "model", "SDres", "trend"),
-                            colnames(f$fitres))],
+                            colnames(f$fitres)), drop = FALSE],
       quality_metrics[, intersect(c("id", "pseudo_R2", "SNR", "effect_pct"),
-                                   colnames(quality_metrics))],
+                                   colnames(quality_metrics)), drop = FALSE],
       by = "id", all.x = TRUE
     )
     write.csv(model_summary, file.path(opt$outdir, "model_fit_summary.csv"), row.names = FALSE)
@@ -512,46 +643,77 @@ if (n_selected > 0) {
     if (opt$bmd) {
       cat("\n=== BMD Analysis ===\n")
       cat("z =", opt$bmd_z, "| x =", opt$bmd_x, "| bootstrap:", opt$bootstrap, "\n")
-      r_bmd <- tryCatch(bmdcalc(f = f, z = opt$bmd_z, x = opt$bmd_x), error = function(e) NULL)
+      r_bmd <- tryCatch(
+        bmdcalc(f = f, z = opt$bmd_z, x = opt$bmd_x),
+        error = function(e) {
+          cat("ERROR: bmdcalc() failed:", conditionMessage(e), "\n")
+          NULL
+        }
+      )
 
       if (!is.null(r_bmd)) {
         if (opt$bootstrap) {
           cat("Bootstrap (", opt$niter, " iterations) on", n_cores, "cores...\n")
-          cl <- b_bmd <- NULL
-          tryCatch({
-            cl <- parallel::makeCluster(n_cores)
-            parallel::clusterEvalQ(cl, library(DRomics))
-            # Same NA-safe patch as above (see that comment for why), applied
-            # per-worker since these are fresh processes with their own
-            # unpatched DRomics namespace.
-            parallel::clusterEvalQ(cl, {
-              .na_safe_outofrange <- function(fn) {
-                force(fn)
-                function(fit, signalmin, signalmax) {
-                  out <- fn(fit, signalmin, signalmax)
-                  if (length(out) != 1 || is.na(out)) TRUE else out
+          b_bmd <- NULL
+          bmdboot_fmls <- names(formals(DRomics::bmdboot))
+
+          if ("cl" %in% bmdboot_fmls && n_cores > 1L) {
+            cl <- NULL
+            tryCatch({
+              cl <- parallel::makeCluster(n_cores)
+              parallel::clusterEvalQ(cl, library(DRomics))
+              # Same NA-safe patch as above (applied per-worker for fresh PSOCK sessions)
+              parallel::clusterEvalQ(cl, {
+                .na_safe_outofrange <- function(fn) {
+                  force(fn)
+                  function(fit, signalmin, signalmax) {
+                    out <- fn(fit, signalmin, signalmax)
+                    if (length(out) != 1 || is.na(out)) TRUE else out
+                  }
                 }
-              }
-              for (.nm in c("fGauss4poutofrange", "fGauss5poutofrange",
-                            "fLGauss4poutofrange", "fLGauss5poutofrange")) {
-                if (exists(.nm, envir = asNamespace("DRomics"), inherits = FALSE)) {
-                  assignInNamespace(.nm, .na_safe_outofrange(get(.nm, envir = asNamespace("DRomics"),
-                                                                  inherits = FALSE)),
-                                     ns = "DRomics")
+                for (.nm in c("fGauss4poutofrange", "fGauss5poutofrange",
+                              "fLGauss4poutofrange", "fLGauss5poutofrange")) {
+                  if (exists(.nm, envir = asNamespace("DRomics"), inherits = FALSE)) {
+                    assignInNamespace(.nm, .na_safe_outofrange(get(.nm, envir = asNamespace("DRomics"),
+                                                                    inherits = FALSE)),
+                                       ns = "DRomics")
+                  }
                 }
-              }
+                NULL
+              })
+              parallel::clusterExport(cl, "r_bmd", envir = environment())
+              b_bmd <- bmdboot(r = r_bmd, niter = opt$niter, progressbar = FALSE, cl = cl)
+              cat("Bootstrap completed successfully (cl cluster)\n")
+            }, error = function(e) {
+              cat("Parallel bootstrap (cl) failed:", conditionMessage(e), "\n")
+            }, finally = {
+              if (!is.null(cl)) parallel::stopCluster(cl)
+            })
+          } else if (n_cores > 1L && all(c("parallel", "ncpus") %in% bmdboot_fmls)) {
+            boot_parallel <- if (.Platform$OS.type == "unix") "multicore" else "snow"
+            b_bmd <- tryCatch({
+              res_boot <- bmdboot(r = r_bmd, niter = opt$niter, progressbar = FALSE,
+                                  parallel = boot_parallel, ncpus = n_cores)
+              cat("Bootstrap completed successfully (parallel = '", boot_parallel,
+                  "', ncpus =", n_cores, ")\n", sep = "")
+              res_boot
+            }, error = function(e) {
+              cat("Parallel bootstrap (", boot_parallel, ") failed:", conditionMessage(e), "\n")
               NULL
             })
-            parallel::clusterExport(cl, "r_bmd", envir = environment())
-            b_bmd <- bmdboot(r = r_bmd, niter = opt$niter, progressbar = FALSE, cl = cl)
-            cat("Bootstrap completed successfully\n")
-          }, error = function(e) cat("Parallel bootstrap failed:", e$message, "\n"),
-          finally = { if (!is.null(cl)) parallel::stopCluster(cl) })
-          if (is.null(b_bmd)) {
-            cat("Retrying bootstrap without parallelization...\n")
-            b_bmd <- tryCatch(bmdboot(r = r_bmd, niter = opt$niter, parallel = "no"),
-                               error = function(e) NULL)
           }
+
+          if (is.null(b_bmd)) {
+            cat("Running bootstrap without parallelization (parallel = 'no')...\n")
+            b_bmd <- tryCatch(
+              bmdboot(r = r_bmd, niter = opt$niter, progressbar = FALSE, parallel = "no"),
+              error = function(e) {
+                cat("ERROR: Serial bootstrap (bmdboot) failed:", conditionMessage(e), "\n")
+                NULL
+              }
+            )
+          }
+
           filtered_bmd <- if (!is.null(b_bmd))
             bmdfilter(b_bmd$res, BMDfilter = "definedCI",  BMDtype = "zSD")
           else
@@ -561,21 +723,12 @@ if (n_selected > 0) {
         }
 
         if (nrow(filtered_bmd) > 0) {
-          # filtered_bmd$id may contain gene symbols (from relabelling) or ENSEMBL IDs
-          # Try ENSEMBL match first, then check if ID is already a symbol
+          # filtered_bmd$id is always the unique original ID (ensembl_id); attach symbol separately
           filtered_bmd$gene_symbol <- gene_map$gene_symbol[match(filtered_bmd$id, gene_map$ensembl_id)]
-          # For IDs that are already symbols (post-relabelling), use them directly
-          still_na <- is.na(filtered_bmd$gene_symbol)
-          if (any(still_na)) {
-            is_known_symbol <- filtered_bmd$id[still_na] %in% gene_map$gene_symbol
-            filtered_bmd$gene_symbol[still_na][is_known_symbol] <-
-              filtered_bmd$id[still_na][is_known_symbol]
-            # Final fallback: use the ID as-is
-            filtered_bmd$gene_symbol[is.na(filtered_bmd$gene_symbol)] <-
-              filtered_bmd$id[is.na(filtered_bmd$gene_symbol)]
-          }
-          filtered_bmd <- filtered_bmd[order(filtered_bmd$BMD.zSD, na.last = TRUE), ]
-          valid <- filtered_bmd[!is.na(filtered_bmd$BMD.zSD) & filtered_bmd$BMD.zSD > 0, ]
+          na_sym <- is.na(filtered_bmd$gene_symbol) | !nzchar(filtered_bmd$gene_symbol)
+          filtered_bmd$gene_symbol[na_sym] <- filtered_bmd$id[na_sym]
+          filtered_bmd <- filtered_bmd[order(filtered_bmd$BMD.zSD, na.last = TRUE), , drop = FALSE]
+          valid <- filtered_bmd[!is.na(filtered_bmd$BMD.zSD) & filtered_bmd$BMD.zSD > 0, , drop = FALSE]
 
           if (nrow(valid) > 0) {
             bmd_performed <- TRUE
@@ -592,7 +745,7 @@ if (n_selected > 0) {
               if (n_above_max > 0) {
                 cat("NTP max-dose filter: removed", n_above_max, "genes with BMD >",
                     round(max_dose, 4), "(highest tested dose)\n")
-                valid <- valid[!above_max, ]
+                valid <- valid[!above_max, , drop = FALSE]
               }
             }
 
@@ -613,7 +766,7 @@ if (n_selected > 0) {
               if (n_extrapolated > 0) {
                 cat("  --bmd_extrap_filter=TRUE: removing", n_extrapolated,
                     "extrapolated genes from the tPOD gene set\n")
-                valid <- valid[!valid$bmd_extrapolated, ]
+                valid <- valid[!valid$bmd_extrapolated, , drop = FALSE]
               }
             } else if (n_extrapolated > 0) {
               cat("  Flagged but NOT removed (default; --bmd_extrap_filter=TRUE to remove).\n")
@@ -623,11 +776,13 @@ if (n_selected > 0) {
 
             # ── Gap 1: BMDU/BMDL ratio filter (configurable threshold) ───────
             # NTP 2018: ratio < 40 | EFSA 2022: ratio < 50
-            has_ci <- "BMD.zSD.lower" %in% colnames(valid) &
-                       "BMD.zSD.upper" %in% colnames(valid)
+            has_ci <- ("BMD.zSD.lower" %in% colnames(valid)) &&
+                      ("BMD.zSD.upper" %in% colnames(valid)) &&
+                      any(is.finite(valid$BMD.zSD.lower) & is.finite(valid$BMD.zSD.upper))
+            bmdu_bmdl_filter_applied <- isTRUE(has_ci)
             ratio_threshold <- opt$bmdu_bmdl_ratio
             n_before_ratio <- nrow(valid)
-            n_ratio_filtered <- 0
+            n_ratio_filtered <- 0L
 
             if (has_ci) {
               valid$BMDL <- valid$BMD.zSD.lower
@@ -646,36 +801,37 @@ if (n_selected > 0) {
                   n_ratio_filtered, "of", n_before_ratio, "genes removed\n")
 
               valid$ratio_pass <- !ratio_fail | is.na(ratio_fail)
-              valid_efsa <- valid[valid$ratio_pass, ]
+              valid_efsa <- valid[valid$ratio_pass, , drop = FALSE]
             } else {
               cat("No bootstrap CI available — skipping BMDU/BMDL ratio filter\n")
-              valid$BMDL <- NA
-              valid$BMDU <- NA
-              valid$BMDU_BMDL_ratio <- NA
+              valid$BMDL <- NA_real_
+              valid$BMDU <- NA_real_
+              valid$BMDU_BMDL_ratio <- NA_real_
               valid$ratio_pass <- TRUE
               valid_efsa <- valid
             }
 
             # ── NTP quality filter summary ───────────────────────────────────
             ntp_summary <- list(
-              max_dose_filter    = opt$bmd_max_dose_filter,
-              n_removed_maxdose  = n_above_max,
-              max_dose           = max_dose,
-              extrap_factor      = opt$bmd_extrap_factor,
-              extrap_threshold   = extrap_threshold,
-              n_extrapolated     = n_extrapolated,
-              extrap_filter      = isTRUE(opt$bmd_extrap_filter),
-              n_removed_extrap   = n_removed_extrap,
-              ratio_threshold    = ratio_threshold,
-              n_removed_ratio    = n_ratio_filtered,
-              has_bootstrap_ci   = has_ci,
-              n_fold_change_removed = n_fc_filtered,
-              fold_change_min    = opt$fold_change_min,
-              select_method      = opt$select_method
+              max_dose_filter          = opt$bmd_max_dose_filter,
+              n_removed_maxdose        = n_above_max,
+              max_dose                 = max_dose,
+              extrap_factor            = opt$bmd_extrap_factor,
+              extrap_threshold         = extrap_threshold,
+              n_extrapolated           = n_extrapolated,
+              extrap_filter            = isTRUE(opt$bmd_extrap_filter),
+              n_removed_extrap         = n_removed_extrap,
+              ratio_threshold          = ratio_threshold,
+              n_removed_ratio          = n_ratio_filtered,
+              has_bootstrap_ci         = has_ci,
+              bmdu_bmdl_filter_applied = bmdu_bmdl_filter_applied,
+              n_fold_change_removed    = n_fc_filtered,
+              fold_change_min          = opt$fold_change_min,
+              select_method            = opt$select_method
             )
 
             # ── Distribution-based tPOD methods ──────────────────────────────
-            # Use EFSA-filtered genes for tPOD computation
+            # Use EFSA/NTP-filtered genes (valid_efsa) consistently across tPODs, summaries, and plots
             efsa_bmds <- sort(valid_efsa$BMD.zSD)
             n_efsa <- length(efsa_bmds)
 
@@ -694,7 +850,7 @@ if (n_selected > 0) {
             # Method 2: 5th percentile (Farmahin et al. 2017)
             if (n_efsa >= 25) {
               tpod_methods$perc05 <- list(
-                value = round(quantile(efsa_bmds, 0.05), 6),
+                value = round(unname(quantile(efsa_bmds, 0.05)), 6),
                 label = "5th Percentile BMD",
                 ref   = "Farmahin et al. 2017",
                 n_genes_used = n_efsa
@@ -704,14 +860,14 @@ if (n_selected > 0) {
             # Method 3: 10th percentile
             if (n_efsa >= 10) {
               tpod_methods$perc10 <- list(
-                value = round(quantile(efsa_bmds, 0.10), 6),
+                value = round(unname(quantile(efsa_bmds, 0.10)), 6),
                 label = "10th Percentile BMD",
                 ref   = "Johnson et al. 2022",
                 n_genes_used = n_efsa
               )
             }
 
-            # Method 4: First mode (ECDF max curvature) — simplified kneedle
+            # Method 4: ECDF knee (max distance from diagonal) — simplified kneedle
             if (n_efsa >= 25) {
               log_bmds <- log10(efsa_bmds)
               ecdf_y   <- seq_along(log_bmds) / n_efsa
@@ -723,59 +879,75 @@ if (n_selected > 0) {
               knee_idx <- which.max(dists)
               tpod_methods$first_mode <- list(
                 value = round(efsa_bmds[knee_idx], 6),
-                label = "First Mode (Max Curvature)",
+                label = "ECDF knee (max distance from diagonal)",
                 ref   = "Pagé-Larivière et al. 2019",
                 n_genes_used = n_efsa
               )
             }
 
-            # Method 5: Median BMD of all genes
-            tpod_methods$median_all <- list(
-              value = round(median(efsa_bmds), 6),
-              label = "Median BMD (All Genes)",
-              ref   = "Thomas et al. 2013",
-              n_genes_used = n_efsa
-            )
+            # Method 5: Median BMD of all filtered genes
+            if (n_efsa > 0) {
+              tpod_methods$median_all <- list(
+                value = round(median(efsa_bmds), 6),
+                label = "Median BMD (All Genes)",
+                ref   = "Thomas et al. 2013",
+                n_genes_used = n_efsa
+              )
+            }
 
             cat("Distribution-based tPOD methods computed:", length(tpod_methods), "\n")
             for (nm in names(tpod_methods)) {
               cat("  ", tpod_methods[[nm]]$label, ":", tpod_methods[[nm]]$value, "uM\n")
             }
 
-            bmd_summary   <- list(
-              total_bmds  = nrow(valid),
-              total_bmds_filtered = n_efsa,
-              ntp_quality_filters = ntp_summary,
-              has_bootstrap_ci = has_ci,
-              min_bmd     = min(valid$BMD.zSD),
-              max_bmd     = max(valid$BMD.zSD),
-              median_bmd  = median(valid$BMD.zSD),
-              mean_bmd    = mean(valid$BMD.zSD),
-              tpod_methods = tpod_methods
+            bmd_summary <- list(
+              total_bmds               = nrow(valid),
+              total_bmds_filtered      = n_efsa,
+              ntp_quality_filters      = ntp_summary,
+              has_bootstrap_ci         = has_ci,
+              bmdu_bmdl_filter_applied = bmdu_bmdl_filter_applied,
+              min_bmd                  = if (n_efsa > 0) min(efsa_bmds) else NA_real_,
+              max_bmd                  = if (n_efsa > 0) max(efsa_bmds) else NA_real_,
+              median_bmd               = if (n_efsa > 0) median(efsa_bmds) else NA_real_,
+              mean_bmd                 = if (n_efsa > 0) mean(efsa_bmds) else NA_real_,
+              tpod_methods             = tpod_methods
             )
             cat("Valid BMDs:", nrow(valid),
                 "| After quality filters:", n_efsa,
-                "| Median:", round(bmd_summary$median_bmd, 4), "uM\n")
+                "| Median:", if (n_efsa > 0) round(bmd_summary$median_bmd, 4) else "NA", "uM\n")
 
-            write.csv(filtered_bmd, file.path(opt$outdir, "bmd_results.csv"),        row.names = FALSE)
-            write.csv(head(valid, 50), file.path(opt$outdir, "top50_sensitive_genes.csv"), row.names = FALSE)
+            # Attach quality flags & mapped_ensembl_id onto filtered_bmd for bmd_results.csv (unique IDs preserved)
+            q_idx <- match(filtered_bmd$id, valid$id)
+            filtered_bmd$bmd_extrapolated <- ifelse(!is.na(q_idx), valid$bmd_extrapolated[q_idx], NA)
+            filtered_bmd$BMDL             <- ifelse(!is.na(q_idx), valid$BMDL[q_idx], NA_real_)
+            filtered_bmd$BMDU             <- ifelse(!is.na(q_idx), valid$BMDU[q_idx], NA_real_)
+            filtered_bmd$BMDU_BMDL_ratio  <- ifelse(!is.na(q_idx), valid$BMDU_BMDL_ratio[q_idx], NA_real_)
+            filtered_bmd$ratio_pass       <- ifelse(!is.na(q_idx), valid$ratio_pass[q_idx], FALSE)
+            gm_idx <- match(filtered_bmd$id, gene_map$ensembl_id)
+            filtered_bmd$mapped_ensembl_id <- ifelse(!is.na(gm_idx), gene_map$mapped_ensembl_id[gm_idx], as.character(filtered_bmd$id))
 
-            p_bmd <- ggplot(valid, aes(x = BMD.zSD)) +
-              geom_histogram(bins = 30, fill = "#1a6b3a", alpha = 0.8, color = "white") +
-              geom_vline(xintercept = median(valid$BMD.zSD), color = "red", linetype = "dashed") +
-              labs(title = "BMD Distribution",
-                   subtitle = paste0("Median BMD = ", round(bmd_summary$median_bmd, 3), " \u03bcM"),
-                   x = expression(paste("BMD (", mu, "M)")), y = "Count") +
-              theme_minimal()
-            ggsave(file.path(opt$outdir, "bmd_distribution.png"), p_bmd,
-                   width = 10, height = 6, dpi = 300)
+            write.csv(filtered_bmd, file.path(opt$outdir, "bmd_results.csv"), row.names = FALSE)
+            write.csv(head(valid_efsa, 50), file.path(opt$outdir, "top50_sensitive_genes.csv"), row.names = FALSE)
 
-            if (nrow(valid) >= 10) {
-              top25   <- head(valid, 25)
-              p_sens  <- ggplot(top25, aes(x = reorder(gene_symbol, -BMD.zSD), y = BMD.zSD)) +
+            if (nrow(valid_efsa) > 0) {
+              p_bmd <- ggplot(valid_efsa, aes(x = BMD.zSD)) +
+                geom_histogram(bins = 30, fill = "#1a6b3a", alpha = 0.8, color = "white") +
+                geom_vline(xintercept = median(valid_efsa$BMD.zSD), color = "red", linetype = "dashed") +
+                labs(title = "BMD Distribution",
+                     subtitle = paste0("Median BMD = ", round(bmd_summary$median_bmd, 3), " \u03bcM (n = ",
+                                       nrow(valid_efsa), " quality-filtered genes)"),
+                     x = expression(paste("BMD (", mu, "M)")), y = "Count") +
+                theme_minimal()
+              ggsave(file.path(opt$outdir, "bmd_distribution.png"), p_bmd,
+                     width = 10, height = 6, dpi = 300)
+            }
+
+            if (nrow(valid_efsa) >= 10) {
+              top25  <- head(valid_efsa, 25)
+              p_sens <- ggplot(top25, aes(x = reorder(gene_symbol, -BMD.zSD), y = BMD.zSD)) +
                 geom_col(fill = "#2196F3", alpha = 0.8) + coord_flip() +
                 labs(title    = paste("Top 25 Most Sensitive Genes \u2014", opt$treatment),
-                     subtitle = "Ordered by BMD (lower = more sensitive)",
+                     subtitle = "Ordered by BMD (lower = more sensitive; quality-filtered)",
                      x = "", y = expression(paste("BMD (", mu, "M)"))) +
                 theme_minimal()
               ggsave(file.path(opt$outdir, "top25_sensitive_genes.png"), p_sens,
@@ -796,140 +968,233 @@ tpod_performed <- FALSE
 tpod_summary   <- list()
 n_pathways_pass <- 0
 
-if (bmd_performed && nrow(valid_efsa) >= 5) {
+if (bmd_performed && exists("valid_efsa") && nrow(valid_efsa) >= 5) {
   cat("\n=== Pathway-level tPOD Analysis (NTP 2018) ===\n")
   cat("Valid BMD genes (EFSA-filtered):", nrow(valid_efsa), "\n")
+  cat("Pathway universe:", opt$pathway_universe,
+      "| MSigDB:", isTRUE(opt$use_msigdb),
+      "| C2:CGP:", isTRUE(opt$include_c2_cgp), "\n")
 
-  # valid$id may contain gene symbols (relabelled for plotting).
-  # Map them back to ENSEMBL IDs for annotation DB lookups.
-  if (exists("symbol_to_ensembl")) {
-    bmd_gene_ids <- ifelse(
-      valid_efsa$id %in% gene_map$ensembl_id,
-      valid_efsa$id,  # already ENSEMBL
-      ifelse(!is.na(symbol_to_ensembl[valid_efsa$id]),
-             symbol_to_ensembl[valid_efsa$id],
-             valid_efsa$id)
+  # valid_efsa$id retains unique original IDs; map non-ENSG symbols to ENSEMBL
+  # when needed so symbol-only TempO-Seq/uploaded matrices can reach pathway tPOD.
+  raw_bmd_ids    <- as.character(valid_efsa$id)
+  bmd_gene_ids   <- raw_bmd_ids
+  measured_genes <- rownames(counts_mat)
+  non_ensg_bmd   <- !grepl("^ENSG", raw_bmd_ids)
+  if (any(non_ensg_bmd)) {
+    sym_keys <- unique(c(raw_bmd_ids[non_ensg_bmd],
+                         measured_genes[!grepl("^ENSG", measured_genes)]))
+    sym_to_ens <- tryCatch(
+      AnnotationDbi::mapIds(org.Hs.eg.db, keys = sym_keys, column = "ENSEMBL",
+                            keytype = "SYMBOL", multiVals = "first"),
+      error = function(e) {
+        cat("  SYMBOL->ENSEMBL fallback mapping failed:", conditionMessage(e), "\n")
+        setNames(rep(NA_character_, length(sym_keys)), sym_keys)
+      }
     )
-  } else {
-    bmd_gene_ids <- valid_efsa$id
+    mapped_bmd <- unname(sym_to_ens[raw_bmd_ids[non_ensg_bmd]])
+    has_map    <- !is.na(mapped_bmd) & nzchar(mapped_bmd)
+    bmd_gene_ids[non_ensg_bmd][has_map] <- mapped_bmd[has_map]
+    # Also map measured_genes for consistent --pathway_universe=measured denominators
+    non_ensg_m <- !grepl("^ENSG", measured_genes)
+    if (any(non_ensg_m)) {
+      mapped_m <- unname(sym_to_ens[measured_genes[non_ensg_m]])
+      has_m    <- !is.na(mapped_m) & nzchar(mapped_m)
+      measured_genes[non_ensg_m][has_m] <- mapped_m[has_m]
+    }
+    cat("Mapped non-ENSEMBL symbols to ENSEMBL for pathway tPOD:",
+        sum(has_map), "/", sum(non_ensg_bmd), "\n")
   }
-  cat("ENSEMBL IDs resolved for pathway mapping:", sum(grepl("^ENSG", bmd_gene_ids)),
+  cat("ENSEMBL IDs available for pathway mapping:", sum(grepl("^ENSG", bmd_gene_ids)),
       "/", length(bmd_gene_ids), "\n")
 
-  # ── Step 1: Map ALL human ENSEMBL genes to GO BP (for pathway sizes) ──────
-  # Then subset to our BMD genes. This avoids unreliable reverse lookups.
-  cat("Step 1: Mapping genes to GO Biological Process...\n")
+  # ── Step 1: Map ALL human ENSEMBL genes to GO BP via GOALL/ONTOLOGYALL ────
+  # GOALL propagates annotations up the GO DAG (standard for GO enrichment / NTP 2018).
+  cat("Step 1: Mapping genes to GO Biological Process (GOALL/ONTOLOGYALL)...\n")
 
   all_go <- tryCatch({
-    # Get ALL human ENSEMBL → GO mappings (this is the reliable direction)
     all_ensembl <- keys(org.Hs.eg.db, keytype = "ENSEMBL")
     cat("  Total ENSEMBL IDs in org.Hs.eg.db:", length(all_ensembl), "\n")
 
     raw <- AnnotationDbi::select(org.Hs.eg.db,
                                   keys    = all_ensembl,
-                                  columns = c("ENSEMBL", "GO", "ONTOLOGY"),
+                                  columns = c("ENSEMBL", "GOALL", "ONTOLOGYALL"),
                                   keytype = "ENSEMBL")
-    # Keep only Biological Process with valid GO IDs
-    bp <- raw[!is.na(raw$GO) & !is.na(raw$ONTOLOGY) & raw$ONTOLOGY == "BP",
-              c("ENSEMBL", "GO")]
+    bp <- raw[!is.na(raw$GOALL) & !is.na(raw$ONTOLOGYALL) & raw$ONTOLOGYALL == "BP",
+              c("ENSEMBL", "GOALL"), drop = FALSE]
+    colnames(bp) <- c("ENSEMBL", "GO")
     bp <- unique(bp)
-    cat("  GO BP mappings:", nrow(bp), "(", length(unique(bp$GO)), "GO terms )\n")
+    cat("  GO BP mappings (propagated GOALL):", nrow(bp), "(", length(unique(bp$GO)), "GO terms )\n")
     bp
   }, error = function(e) {
-    cat("  GO mapping FAILED:", e$message, "\n")
+    cat("  GO mapping FAILED:", conditionMessage(e), "\n")
     NULL
   })
 
-  # ── Step 1b: KEGG mapping ─────────────────────────────────────────────────
+  # ── Step 1b: KEGG mapping (prefer KEGGREST -> msigdbr KEGG -> org.Hs.eg.db fallback) ──
   cat("Step 1b: Mapping genes to KEGG pathways...\n")
+  kegg_source <- "none"
+  all_kegg    <- NULL
 
-  all_kegg <- tryCatch({
-    all_ensembl <- keys(org.Hs.eg.db, keytype = "ENSEMBL")
-    raw_k <- AnnotationDbi::select(org.Hs.eg.db,
-                                    keys    = all_ensembl,
-                                    columns = c("ENSEMBL", "PATH"),
-                                    keytype = "ENSEMBL")
-    kp <- raw_k[!is.na(raw_k$PATH), c("ENSEMBL", "PATH")]
-    kp$PATH <- paste0("hsa", kp$PATH)
-    kp <- unique(kp)
-    cat("  KEGG mappings:", nrow(kp), "(", length(unique(kp$PATH)), "pathways )\n")
-    kp
-  }, error = function(e) {
-    cat("  KEGG mapping FAILED:", e$message, "\n")
-    NULL
-  })
+  # Priority 1: live KEGG REST via KEGGREST
+  if (requireNamespace("KEGGREST", quietly = TRUE)) {
+    all_kegg <- tryCatch({
+      klinks <- KEGGREST::keggLink("pathway", "hsa")
+      if (length(klinks) == 0) stop("Empty response from KEGGREST::keggLink")
+      entrez_ids <- sub("^hsa:", "", names(klinks))
+      path_ids   <- sub("^path:", "", unname(klinks))
+      e2ens <- AnnotationDbi::select(org.Hs.eg.db,
+                                      keys    = unique(entrez_ids),
+                                      columns = c("ENTREZID", "ENSEMBL"),
+                                      keytype = "ENTREZID")
+      e2ens <- unique(e2ens[!is.na(e2ens$ENSEMBL), c("ENTREZID", "ENSEMBL"), drop = FALSE])
+      kp <- merge(
+        data.frame(ENTREZID = entrez_ids, PATH = path_ids, stringsAsFactors = FALSE),
+        e2ens, by = "ENTREZID"
+      )[, c("ENSEMBL", "PATH"), drop = FALSE]
+      kp <- unique(kp)
+      kegg_source <<- "KEGGREST"
+      cat("  KEGG mappings (KEGGREST):", nrow(kp), "(", length(unique(kp$PATH)), "pathways )\n")
+      kp
+    }, error = function(e) {
+      cat("  KEGGREST lookup unavailable:", conditionMessage(e), "\n")
+      NULL
+    })
+  }
+
+  # Priority 2: msigdbr KEGG subcollection (CP:KEGG_MEDICUS / CP:KEGG_LEGACY / CP:KEGG)
+  if (is.null(all_kegg) && requireNamespace("msigdbr", quietly = TRUE)) {
+    for (sub_k in c("CP:KEGG_MEDICUS", "CP:KEGG_LEGACY", "CP:KEGG")) {
+      k_msig <- tryCatch(fetch_msigdbr_sets("C2", sub_k), error = function(e) NULL)
+      if (!is.null(k_msig) && nrow(k_msig) > 0 && "ensembl_gene" %in% colnames(k_msig)) {
+        kp <- unique(data.frame(
+          ENSEMBL = as.character(k_msig$ensembl_gene),
+          PATH    = as.character(k_msig$gs_name),
+          stringsAsFactors = FALSE
+        ))
+        kp <- kp[!is.na(kp$ENSEMBL) & nzchar(kp$ENSEMBL), , drop = FALSE]
+        if (nrow(kp) > 0) {
+          all_kegg    <- kp
+          kegg_source <- paste0("msigdbr:", sub_k)
+          cat("  KEGG mappings (", kegg_source, "):", nrow(kp),
+              "(", length(unique(kp$PATH)), "pathways )\n")
+          break
+        }
+      }
+    }
+  }
+
+  # Priority 3: legacy org.Hs.eg.db PATH fallback (explicit warning)
+  if (is.null(all_kegg)) {
+    warning("KEGGREST and msigdbr KEGG unavailable — falling back to legacy org.Hs.eg.db PATH mappings (outdated KEGG freeze).")
+    all_kegg <- tryCatch({
+      all_ensembl <- keys(org.Hs.eg.db, keytype = "ENSEMBL")
+      raw_k <- AnnotationDbi::select(org.Hs.eg.db,
+                                      keys    = all_ensembl,
+                                      columns = c("ENSEMBL", "PATH"),
+                                      keytype = "ENSEMBL")
+      kp <- raw_k[!is.na(raw_k$PATH), c("ENSEMBL", "PATH"), drop = FALSE]
+      kp$PATH <- paste0("hsa", kp$PATH)
+      kp <- unique(kp)
+      kegg_source <<- "org.Hs.eg.db_legacy"
+      cat("  KEGG mappings (org.Hs.eg.db legacy fallback):", nrow(kp),
+          "(", length(unique(kp$PATH)), "pathways )\n")
+      kp
+    }, error = function(e) {
+      cat("  KEGG mapping FAILED:", conditionMessage(e), "\n")
+      NULL
+    })
+  }
 
   # ── Step 1c: MSigDB Hallmark (H) + C2 (curated) gene sets ────────────────
-  # Uses msigdbr package for programmatic access to MSigDB with ENSEMBL mappings
+  # Gated on --use_msigdb; C2:CGP excluded unless --include_c2_cgp TRUE.
   all_hallmark <- NULL
   all_c2       <- NULL
 
-  if (requireNamespace("msigdbr", quietly = TRUE)) {
-    cat("Step 1c: Loading MSigDB gene sets via msigdbr...\n")
+  if (isTRUE(opt$use_msigdb)) {
+    if (requireNamespace("msigdbr", quietly = TRUE)) {
+      cat("Step 1c: Loading MSigDB gene sets via fetch_msigdbr_sets()...\n")
 
-    # Hallmark (H) — 50 curated, non-redundant gene sets
-    tryCatch({
-      h_sets <- msigdbr::msigdbr(species = "Homo sapiens", category = "H")
-      h_map  <- unique(h_sets[, c("ensembl_gene", "gs_name")])
-      h_map  <- h_map[nchar(h_map$ensembl_gene) > 0, ]
-      colnames(h_map) <- c("ENSEMBL", "PATHWAY")
-      all_hallmark <- h_map
-      cat("  Hallmark mappings:", nrow(h_map), "(",
-          length(unique(h_map$PATHWAY)), "gene sets )\n")
-    }, error = function(e) {
-      cat("  Hallmark loading FAILED:", e$message, "\n")
-    })
+      # Hallmark (H) — 50 curated, non-redundant gene sets
+      tryCatch({
+        h_sets <- fetch_msigdbr_sets("H")
+        h_map  <- unique(data.frame(
+          ENSEMBL = as.character(h_sets$ensembl_gene),
+          PATHWAY = as.character(h_sets$gs_name),
+          stringsAsFactors = FALSE
+        ))
+        h_map <- h_map[!is.na(h_map$ENSEMBL) & nzchar(h_map$ENSEMBL), , drop = FALSE]
+        all_hallmark <- h_map
+        cat("  Hallmark mappings:", nrow(h_map), "(",
+            length(unique(h_map$PATHWAY)), "gene sets )\n")
+      }, error = function(e) {
+        cat("  Hallmark loading FAILED:", conditionMessage(e), "\n")
+      })
 
-    # C2 (curated gene sets) — canonical pathways + chemical/genetic perturbations
-    tryCatch({
-      c2_sets <- msigdbr::msigdbr(species = "Homo sapiens", category = "C2")
-      c2_map  <- unique(c2_sets[, c("ensembl_gene", "gs_name", "gs_subcat")])
-      c2_map  <- c2_map[nchar(c2_map$ensembl_gene) > 0, ]
-      colnames(c2_map) <- c("ENSEMBL", "PATHWAY", "SUBCAT")
-      all_c2 <- c2_map
-      n_cp  <- length(unique(c2_map$PATHWAY[c2_map$SUBCAT %in%
-                  c("CP", "CP:BIOCARTA", "CP:KEGG", "CP:PID",
-                    "CP:REACTOME", "CP:WIKIPATHWAYS")]))
-      n_cgp <- length(unique(c2_map$PATHWAY[c2_map$SUBCAT == "CGP"]))
-      cat("  C2 mappings:", nrow(c2_map), "(",
-          length(unique(c2_map$PATHWAY)), "gene sets:",
-          n_cp, "CP +", n_cgp, "CGP )\n")
-    }, error = function(e) {
-      cat("  C2 loading FAILED:", e$message, "\n")
-    })
+      # C2 (curated gene sets) — canonical pathways (CP) + optional CGP
+      tryCatch({
+        c2_sets <- fetch_msigdbr_sets("C2")
+        sub_vec <- if ("gs_subcat" %in% colnames(c2_sets)) as.character(c2_sets$gs_subcat) else rep("", nrow(c2_sets))
+        c2_map  <- unique(data.frame(
+          ENSEMBL = as.character(c2_sets$ensembl_gene),
+          PATHWAY = as.character(c2_sets$gs_name),
+          SUBCAT  = sub_vec,
+          stringsAsFactors = FALSE
+        ))
+        c2_map <- c2_map[!is.na(c2_map$ENSEMBL) & nzchar(c2_map$ENSEMBL), , drop = FALSE]
+
+        is_cp  <- grepl("^CP(:|$)", c2_map$SUBCAT)
+        if (!isTRUE(opt$include_c2_cgp)) {
+          c2_map <- c2_map[is_cp, , drop = FALSE]
+          cat("  C2:CGP excluded (--include_c2_cgp FALSE); keeping C2:CP only\n")
+        }
+        all_c2 <- c2_map
+        n_cp  <- length(unique(c2_map$PATHWAY[grepl("^CP(:|$)", c2_map$SUBCAT)]))
+        n_cgp <- length(unique(c2_map$PATHWAY[c2_map$SUBCAT == "CGP"]))
+        cat("  C2 mappings:", nrow(c2_map), "(",
+            length(unique(c2_map$PATHWAY)), "gene sets:",
+            n_cp, "CP +", n_cgp, "CGP )\n")
+      }, error = function(e) {
+        cat("  C2 loading FAILED:", conditionMessage(e), "\n")
+      })
+    } else {
+      cat("  msigdbr package not available — skipping MSigDB collections\n")
+      cat("  Install with: install.packages('msigdbr')\n")
+    }
   } else {
-    cat("  msigdbr package not available — skipping MSigDB collections\n")
-    cat("  Install with: install.packages('msigdbr')\n")
+    cat("Step 1c: MSigDB collections disabled (--use_msigdb FALSE)\n")
   }
 
-  # ── Step 2: Compute pathway sizes from ALL genes ──────────────────────────
-  pathway_sizes <- list()
-  if (!is.null(all_go)) {
-    go_sizes <- table(all_go$GO)
-    for (nm in names(go_sizes)) pathway_sizes[[nm]] <- as.integer(go_sizes[nm])
-    cat("  GO pathway sizes computed:", length(go_sizes), "terms\n")
+  # ── Step 2: Compute pathway sizes (both genome-wide and measured universe) ──
+  pathway_genome_sizes   <- integer(0)
+  pathway_measured_sizes <- integer(0)
+
+  add_pw_sizes <- function(df, id_col, pw_col, label) {
+    if (is.null(df) || nrow(df) == 0) return(invisible(NULL))
+    df_u <- unique(df[, c(id_col, pw_col), drop = FALSE])
+    g_tab <- table(df_u[[pw_col]])
+    pathway_genome_sizes[names(g_tab)] <<- as.integer(g_tab)
+
+    df_m <- df_u[df_u[[id_col]] %in% measured_genes, , drop = FALSE]
+    m_vals <- setNames(rep(0L, length(g_tab)), names(g_tab))
+    if (nrow(df_m) > 0) {
+      m_tab <- table(df_m[[pw_col]])
+      m_vals[names(m_tab)] <- as.integer(m_tab)
+    }
+    pathway_measured_sizes[names(m_vals)] <<- m_vals
+    cat(" ", label, "pathway sizes computed:", length(g_tab), "sets\n")
   }
-  if (!is.null(all_kegg)) {
-    kegg_sizes <- table(all_kegg$PATH)
-    for (nm in names(kegg_sizes)) pathway_sizes[[nm]] <- as.integer(kegg_sizes[nm])
-    cat("  KEGG pathway sizes computed:", length(kegg_sizes), "pathways\n")
-  }
-  if (!is.null(all_hallmark)) {
-    h_sizes <- table(all_hallmark$PATHWAY)
-    for (nm in names(h_sizes)) pathway_sizes[[nm]] <- as.integer(h_sizes[nm])
-    cat("  Hallmark pathway sizes computed:", length(h_sizes), "sets\n")
-  }
-  if (!is.null(all_c2)) {
-    c2_sizes <- table(all_c2$PATHWAY)
-    for (nm in names(c2_sizes)) pathway_sizes[[nm]] <- as.integer(c2_sizes[nm])
-    cat("  C2 pathway sizes computed:", length(c2_sizes), "sets\n")
-  }
+
+  add_pw_sizes(all_go,       "ENSEMBL", "GO",      "GO")
+  add_pw_sizes(all_kegg,     "ENSEMBL", "PATH",    "KEGG")
+  add_pw_sizes(all_hallmark, "ENSEMBL", "PATHWAY", "Hallmark")
+  add_pw_sizes(all_c2,       "ENSEMBL", "PATHWAY", "C2")
 
   # ── Step 3: Build gene-to-pathway mapping for BMD genes only ──────────────
   gene2pathway <- data.frame(gene_id = character(), pathway_id = character(),
                               category = character(), stringsAsFactors = FALSE)
   if (!is.null(all_go)) {
-    bmd_go <- all_go[all_go$ENSEMBL %in% bmd_gene_ids, ]
+    bmd_go <- all_go[all_go$ENSEMBL %in% bmd_gene_ids, , drop = FALSE]
     if (nrow(bmd_go) > 0) {
       bmd_go_df <- data.frame(gene_id = bmd_go$ENSEMBL, pathway_id = bmd_go$GO,
                                category = "GO:BP", stringsAsFactors = FALSE)
@@ -937,7 +1202,7 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
     }
   }
   if (!is.null(all_kegg)) {
-    bmd_kegg <- all_kegg[all_kegg$ENSEMBL %in% bmd_gene_ids, ]
+    bmd_kegg <- all_kegg[all_kegg$ENSEMBL %in% bmd_gene_ids, , drop = FALSE]
     if (nrow(bmd_kegg) > 0) {
       bmd_kegg_df <- data.frame(gene_id = bmd_kegg$ENSEMBL, pathway_id = bmd_kegg$PATH,
                                  category = "KEGG", stringsAsFactors = FALSE)
@@ -945,7 +1210,7 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
     }
   }
   if (!is.null(all_hallmark)) {
-    bmd_h <- all_hallmark[all_hallmark$ENSEMBL %in% bmd_gene_ids, ]
+    bmd_h <- all_hallmark[all_hallmark$ENSEMBL %in% bmd_gene_ids, , drop = FALSE]
     if (nrow(bmd_h) > 0) {
       bmd_h_df <- data.frame(gene_id = bmd_h$ENSEMBL, pathway_id = bmd_h$PATHWAY,
                               category = "Hallmark", stringsAsFactors = FALSE)
@@ -953,13 +1218,9 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
     }
   }
   if (!is.null(all_c2)) {
-    bmd_c2 <- all_c2[all_c2$ENSEMBL %in% bmd_gene_ids, ]
+    bmd_c2 <- all_c2[all_c2$ENSEMBL %in% bmd_gene_ids, , drop = FALSE]
     if (nrow(bmd_c2) > 0) {
-      # Label CP subcollections as "C2:CP" and CGP as "C2:CGP"
-      bmd_c2$cat_label <- ifelse(
-        bmd_c2$SUBCAT %in% c("CP", "CP:BIOCARTA", "CP:KEGG", "CP:PID",
-                              "CP:REACTOME", "CP:WIKIPATHWAYS"),
-        "C2:CP", "C2:CGP")
+      bmd_c2$cat_label <- ifelse(grepl("^CP(:|$)", bmd_c2$SUBCAT), "C2:CP", "C2:CGP")
       bmd_c2_df <- data.frame(gene_id = bmd_c2$ENSEMBL, pathway_id = bmd_c2$PATHWAY,
                                category = bmd_c2$cat_label, stringsAsFactors = FALSE)
       gene2pathway <- rbind(gene2pathway, bmd_c2_df)
@@ -972,37 +1233,42 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
 
   if (nrow(gene2pathway) > 0) {
 
-    # ── Step 4: Merge BMD values ────────────────────────────────────────────
-    # gene2pathway$gene_id contains ENSEMBL IDs; valid$id may be gene symbols.
-    # Build lookups keyed by ENSEMBL ID.
+    # ── Step 4: Merge BMD values (keyed by pathway-lookup IDs, preserving unique origin) ──
     bmd_lookup <- setNames(valid_efsa$BMD.zSD, bmd_gene_ids)
     sym_lookup <- setNames(valid_efsa$gene_symbol, bmd_gene_ids)
-    gene2pathway$bmd <- bmd_lookup[gene2pathway$gene_id]
+    bmd_lookup <- bmd_lookup[!duplicated(names(bmd_lookup))]
+    sym_lookup <- sym_lookup[!duplicated(names(sym_lookup))]
+    gene2pathway$bmd         <- bmd_lookup[gene2pathway$gene_id]
     gene2pathway$gene_symbol <- sym_lookup[gene2pathway$gene_id]
-    gene2pathway <- gene2pathway[!is.na(gene2pathway$bmd), ]
+    gene2pathway <- gene2pathway[!is.na(gene2pathway$bmd), , drop = FALSE]
 
     # ── Step 5: Compute per-pathway statistics ──────────────────────────────
     pathway_ids <- unique(gene2pathway$pathway_id)
     cat("Computing pathway-level BMD summaries for", length(pathway_ids), "pathways...\n")
 
     pathway_results <- do.call(rbind, lapply(pathway_ids, function(pid) {
-      members <- gene2pathway[gene2pathway$pathway_id == pid, ]
-      # Deduplicate: one gene might map to same pathway multiple times
-      members <- members[!duplicated(members$gene_id), ]
+      members <- gene2pathway[gene2pathway$pathway_id == pid, , drop = FALSE]
+      members <- members[!duplicated(members$gene_id), , drop = FALSE]
       n_genes <- nrow(members)
-      total_genes <- pathway_sizes[[pid]]
-      if (is.null(total_genes)) total_genes <- 0L
-      coverage <- if (total_genes > 0) n_genes / total_genes else 0
+
+      genome_n   <- unname(pathway_genome_sizes[pid])
+      if (length(genome_n) == 0 || is.na(genome_n)) genome_n <- 0L
+      measured_n <- unname(pathway_measured_sizes[pid])
+      if (length(measured_n) == 0 || is.na(measured_n)) measured_n <- 0L
+
+      total_genes <- if (opt$pathway_universe == "measured") measured_n else genome_n
+      coverage    <- if (total_genes > 0) n_genes / total_genes else 0
 
       data.frame(
         pathway_id   = pid,
         category     = members$category[1],
         n_genes_bmd  = n_genes,
         total_genes  = total_genes,
+        genome_genes = genome_n,
         coverage_pct = round(coverage * 100, 1),
         median_bmd   = round(median(members$bmd), 6),
         mean_bmd     = round(mean(members$bmd), 6),
-        q25_bmd      = round(quantile(members$bmd, 0.25), 6),
+        q25_bmd      = round(unname(quantile(members$bmd, 0.25)), 6),
         min_bmd      = round(min(members$bmd), 6),
         gene_list    = paste(unique(members$gene_symbol), collapse = ";"),
         stringsAsFactors = FALSE
@@ -1011,20 +1277,14 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
 
     cat("Total pathways computed:", nrow(pathway_results), "\n")
 
-    # ── Step 6: Apply NTP 2018 filter criteria ──────────────────────────────
+    # ── Step 6: Apply NTP 2018 filter criteria + uniform [10, 2000] size bounds ──
     ntp_pass <- pathway_results[
       pathway_results$n_genes_bmd >= 3 &
-      (pathway_results$coverage_pct >= 5 | pathway_results$total_genes == 0), ]
+      pathway_results$coverage_pct >= 5 &
+      pathway_results$total_genes >= 10 &
+      pathway_results$total_genes <= 2000, , drop = FALSE]
 
-    # Remove very large generic GO terms (>2000 genes) — only for GO:BP
-    ntp_pass <- ntp_pass[
-      !(ntp_pass$category == "GO:BP" & ntp_pass$total_genes > 2000), ]
-    # Remove very small pathways (< 10 total genes) — only for GO:BP and KEGG
-    ntp_pass <- ntp_pass[
-      !(ntp_pass$category %in% c("GO:BP", "KEGG") &
-        ntp_pass$total_genes > 0 & ntp_pass$total_genes < 10), ]
-
-    ntp_pass <- ntp_pass[order(ntp_pass$median_bmd), ]
+    ntp_pass <- ntp_pass[order(ntp_pass$median_bmd), , drop = FALSE]
     n_pathways_pass <- nrow(ntp_pass)
 
     # Marks which NTP-passing gene sets also clear the (stricter, optional)
@@ -1033,8 +1293,9 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
     ntp_pass$credible <- ntp_pass$coverage_pct >= opt$pathway_min_coverage
     n_pathways_credible <- sum(ntp_pass$credible)
 
-    cat("Pathways passing NTP criteria:", n_pathways_pass,
-        "(", n_pathways_credible, "also >=", opt$pathway_min_coverage, "% coverage )\n")
+    cat("Pathways passing NTP criteria ([10, 2000] size, >=3 genes, >=5% cov):",
+        n_pathways_pass, "(", n_pathways_credible, "also >=",
+        opt$pathway_min_coverage, "% coverage )\n")
 
     if (n_pathways_pass > 0) {
 
@@ -1049,21 +1310,22 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
           cat("  GO term names resolved:", length(go_names), "\n")
         }
       }, error = function(e) {
-        cat("  GO name lookup failed:", e$message, "\n")
+        cat("  GO name lookup failed:", conditionMessage(e), "\n")
       })
 
       kegg_names <- c()
       tryCatch({
         kegg_ids <- ntp_pass$pathway_id[ntp_pass$category == "KEGG"]
-        if (length(kegg_ids) > 0 && requireNamespace("KEGGREST", quietly = TRUE)) {
+        hsa_kegg_ids <- kegg_ids[grepl("^hsa", kegg_ids)]
+        if (length(hsa_kegg_ids) > 0 && requireNamespace("KEGGREST", quietly = TRUE)) {
           kinfo <- KEGGREST::keggList("pathway", "hsa")
           name_map <- setNames(sub(" - Homo sapiens \\(human\\)", "", kinfo),
                                names(kinfo))
-          matched <- name_map[paste0("path:", kegg_ids)]
-          kegg_names <- setNames(ifelse(is.na(matched), kegg_ids, matched), kegg_ids)
+          matched <- name_map[paste0("path:", hsa_kegg_ids)]
+          kegg_names <- setNames(ifelse(is.na(matched), hsa_kegg_ids, matched), hsa_kegg_ids)
         }
       }, error = function(e) {
-        cat("  KEGG name lookup failed:", e$message, "\n")
+        cat("  KEGG name lookup failed:", conditionMessage(e), "\n")
       })
 
       all_names <- c(go_names, kegg_names)
@@ -1072,10 +1334,11 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
         nm <- all_names[ntp_pass$pathway_id[i]]
         if (!is.null(nm) && !is.na(nm) && nchar(nm) > 0) {
           ntp_pass$pathway_name[i] <- nm
-        } else if (ntp_pass$category[i] %in% c("Hallmark", "C2:CP", "C2:CGP")) {
-          # MSigDB names: clean up HALLMARK_P53_PATHWAY → P53 Pathway
+        } else if (ntp_pass$category[i] %in% c("Hallmark", "C2:CP", "C2:CGP") ||
+                   (ntp_pass$category[i] == "KEGG" && !grepl("^hsa", ntp_pass$pathway_id[i]))) {
+          # MSigDB names: clean up HALLMARK_P53_PATHWAY → P53 pathway
           clean <- ntp_pass$pathway_id[i]
-          clean <- sub("^HALLMARK_", "", clean)
+          clean <- sub("^(HALLMARK|KEGG_MEDICUS|KEGG)_", "", clean)
           clean <- gsub("_", " ", clean)
           clean <- paste0(toupper(substr(clean, 1, 1)),
                           tolower(substr(clean, 2, nchar(clean))))
@@ -1086,7 +1349,7 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
       # ── Per-collection tPOD summary ──────────────────────────────────────
       collection_tpod <- list()
       for (cat_name in unique(ntp_pass$category)) {
-        cat_rows <- ntp_pass[ntp_pass$category == cat_name, ]
+        cat_rows <- ntp_pass[ntp_pass$category == cat_name, , drop = FALSE]
         if (nrow(cat_rows) > 0) {
           top_row <- cat_rows[1, ]  # already sorted by median_bmd
           collection_tpod[[cat_name]] <- list(
@@ -1104,11 +1367,11 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
       }
 
       # ── Step 8: tPOD = lowest pathway median BMD ─────────────────────────
-      tpod_row    <- ntp_pass[1, ]
-      tpod_value  <- tpod_row$median_bmd
+      tpod_row       <- ntp_pass[1, ]
+      tpod_value     <- tpod_row$median_bmd
       tpod_performed <- TRUE
 
-      # Add pathway method to the distribution-based tpod_methods
+      # Add pathway methods to the distribution-based tpod_methods
       tpod_methods$pathway_ntp <- list(
         value = round(tpod_value, 6),
         label = "Lowest Pathway Median BMD (NTP 2018)",
@@ -1120,16 +1383,7 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
       )
 
       # ── Coverage-gated tPOD (ARACRA extension, not part of NTP 2018) ───────
-      # Same selection rule as above -- lowest median BMD wins -- but only
-      # among gene sets that also clear pathway_min_coverage. NTP 2018 takes
-      # the unconditional minimum across every gene set that passed its
-      # (n>=3, coverage>=5%) filter; a 3-gene, 13%-coverage set and a
-      # 14-gene, 88%-coverage set compete on equal footing there. This method
-      # answers a different, narrower question -- "most sensitive AMONG
-      # well-supported gene sets" -- for exactly the cases (see pathway curve
-      # plots below) where a thin winner and a well-covered runner-up give
-      # very different answers.
-      credible_rows <- ntp_pass[ntp_pass$credible, ]
+      credible_rows <- ntp_pass[ntp_pass$credible, , drop = FALSE]
       if (nrow(credible_rows) > 0) {
         cred_row <- credible_rows[1, ]  # already sorted by median_bmd
         tpod_methods$pathway_credible <- list(
@@ -1152,22 +1406,28 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
         cat("  Coverage-gated tPOD: no gene set reached", opt$pathway_min_coverage, "% coverage\n")
       }
 
+      # Re-assign into bmd_summary AFTER appending pathway_ntp and pathway_credible
+      # (R lists have value semantics, so bmd_summary$tpod_methods was a stale copy before this!)
+      bmd_summary$tpod_methods <- tpod_methods
+
       tpod_summary <- list(
-        tpod_value       = tpod_value,
-        tpod_pathway     = tpod_row$pathway_name,
-        tpod_pathway_id  = tpod_row$pathway_id,
-        tpod_category    = tpod_row$category,
-        tpod_n_genes     = tpod_row$n_genes_bmd,
-        tpod_coverage    = tpod_row$coverage_pct,
-        tpod_method      = "NTP2018_gene_set",
-        n_pathways_tested = n_pathways_pass,
-        n_pathways_credible = n_pathways_credible,
+        tpod_value           = tpod_value,
+        tpod_pathway         = tpod_row$pathway_name,
+        tpod_pathway_id      = tpod_row$pathway_id,
+        tpod_category        = tpod_row$category,
+        tpod_n_genes         = tpod_row$n_genes_bmd,
+        tpod_coverage        = tpod_row$coverage_pct,
+        tpod_method          = "NTP2018_gene_set",
+        pathway_universe     = opt$pathway_universe,
+        kegg_source          = kegg_source,
+        n_pathways_tested    = n_pathways_pass,
+        n_pathways_credible  = n_pathways_credible,
         pathway_min_coverage = opt$pathway_min_coverage,
-        gene_level_median = bmd_summary$median_bmd,
-        gene_level_q25    = round(quantile(valid_efsa$BMD.zSD, 0.25), 6),
-        tpod_methods     = tpod_methods,
-        collection_tpod  = collection_tpod,
-        top5_pathways    = lapply(seq_len(min(5, nrow(ntp_pass))), function(i) {
+        gene_level_median    = bmd_summary$median_bmd,
+        gene_level_q25       = round(unname(quantile(valid_efsa$BMD.zSD, 0.25)), 6),
+        tpod_methods         = tpod_methods,
+        collection_tpod      = collection_tpod,
+        top5_pathways        = lapply(seq_len(min(5, nrow(ntp_pass))), function(i) {
           list(name = ntp_pass$pathway_name[i], id = ntp_pass$pathway_id[i],
                category = ntp_pass$category[i], median_bmd = ntp_pass$median_bmd[i],
                n_genes = ntp_pass$n_genes_bmd[i], coverage = ntp_pass$coverage_pct[i],
@@ -1180,16 +1440,17 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
       cat("  Pathway:", tpod_row$pathway_name, "(", tpod_row$pathway_id, ")\n")
       cat("  Genes:", tpod_row$n_genes_bmd, "| Coverage:", tpod_row$coverage_pct, "%\n")
 
-      # Save pathway results
+      # Save pathway results (includes both total_genes and genome_genes)
       out_cols <- intersect(c("pathway_id", "pathway_name", "category", "n_genes_bmd",
-                               "total_genes", "coverage_pct", "credible", "median_bmd",
-                               "mean_bmd", "q25_bmd", "min_bmd", "gene_list"), colnames(ntp_pass))
-      write.csv(ntp_pass[, out_cols],
+                               "total_genes", "genome_genes", "coverage_pct", "credible",
+                               "median_bmd", "mean_bmd", "q25_bmd", "min_bmd", "gene_list"),
+                             colnames(ntp_pass))
+      write.csv(ntp_pass[, out_cols, drop = FALSE],
                 file.path(opt$outdir, "pathway_bmd_summary.csv"), row.names = FALSE)
 
       # Pathway sensitivity bar plot
       n_plot_pw <- min(20, nrow(ntp_pass))
-      top_pw    <- ntp_pass[seq_len(n_plot_pw), ]
+      top_pw    <- ntp_pass[seq_len(n_plot_pw), , drop = FALSE]
       top_pw$plot_label <- ifelse(nchar(top_pw$pathway_name) > 45,
         paste0(substr(top_pw$pathway_name, 1, 42), "..."), top_pw$pathway_name)
       top_pw$plot_label <- paste0(top_pw$plot_label, " (", top_pw$n_genes_bmd, ")")
@@ -1215,31 +1476,17 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
              width = 12, height = max(6, 0.35 * n_plot_pw), dpi = 300)
 
       # ── Per-pathway dose-response curves (top N pathways) ───────────────────
-      # One plot per pathway: overlay each member gene's already-fitted curve
-      # using DRomics' own curvesplot(), fed with the exact rows of
-      # valid_efsa (== the bmdcalc()/EFSA-filtered results table) that
-      # gene2pathway was built from — so a thin, noisy bundle of lines here
-      # is the same "small overlapping gene set" risk the pathway ranking
-      # itself can't see, made visible. No new model is fit; curvesplot()
-      # reconstructs each curve from the parametric fit already stored in
-      # that row (model + parameters), same as the tPOD number itself uses.
-      #
-      # ID note: gene2pathway$gene_id is ENSEMBL; valid_efsa$id is whatever
-      # f$fitres$id was at fit time (symbol, with ENSEMBL fallback — see the
-      # bmd_gene_ids bridge above). ensembl_to_valid_id inverts that bridge
-      # so a pathway's ENSEMBL member list can select the matching rows of
-      # valid_efsa for curvesplot().
+      # gene2pathway$gene_id holds ENSEMBL IDs; bmd_gene_ids aligns row-for-row with valid_efsa
+      # (mapping symbol-only matrices to ENSEMBL so pathway curve plots work for them too).
       cat("\nGenerating per-pathway dose-response curve plots...\n")
       N_PATHWAY_CURVES <- min(10, nrow(ntp_pass))
-      ensembl_to_valid_id <- setNames(valid_efsa$id, bmd_gene_ids)
       dose_max_pw <- max(final_meta$dose_numeric)
 
       plot_one_pathway_curve <- function(pw_row) {
         pid <- pw_row$pathway_id
-        members <- gene2pathway[gene2pathway$pathway_id == pid, ]
-        members <- members[!duplicated(members$gene_id), ]
-        valid_ids <- unique(na.omit(unname(ensembl_to_valid_id[members$gene_id])))
-        subset_res <- valid_efsa[valid_efsa$id %in% valid_ids, ]
+        members <- gene2pathway[gene2pathway$pathway_id == pid, , drop = FALSE]
+        members <- members[!duplicated(members$gene_id), , drop = FALSE]
+        subset_res <- valid_efsa[bmd_gene_ids %in% members$gene_id, , drop = FALSE]
         if (nrow(subset_res) == 0) return(NULL)
 
         p <- tryCatch(
@@ -1254,7 +1501,7 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
               subtitle = paste0(nrow(subset_res), "/", pw_row$total_genes, " genes (",
                                  pw_row$coverage_pct, "% coverage) — median BMD = ",
                                  round(pw_row$median_bmd, 4),
-                                 " μM (dashed line) — points = each gene's own BMD")
+                                 " \u03bcM (dashed line) — points = each gene's own BMD")
             ) +
             theme(plot.title = element_text(size = 12, face = "bold"),
                   plot.subtitle = element_text(size = 8.5, color = "grey40")),
@@ -1270,8 +1517,8 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
 
       pathway_curve_files <- list()
       for (i in seq_len(N_PATHWAY_CURVES)) {
-        res <- tryCatch(plot_one_pathway_curve(ntp_pass[i, ]), error = function(e) {
-          cat("  curve plot failed for", ntp_pass$pathway_id[i], ":", e$message, "\n")
+        res <- tryCatch(plot_one_pathway_curve(ntp_pass[i, , drop = FALSE]), error = function(e) {
+          cat("  curve plot failed for", ntp_pass$pathway_id[i], ":", conditionMessage(e), "\n")
           NULL
         })
         if (!is.null(res)) pathway_curve_files[[length(pathway_curve_files) + 1]] <- res
@@ -1281,7 +1528,7 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
       tpod_summary$pathway_curve_files <- pathway_curve_files
 
       write_json(tpod_summary, file.path(opt$outdir, "tpod_summary.json"),
-                 pretty = TRUE, auto_unbox = TRUE)
+                 pretty = TRUE, auto_unbox = TRUE, na = "null")
       cat("tPOD outputs saved\n")
 
     } else {
@@ -1293,23 +1540,31 @@ if (bmd_performed && nrow(valid_efsa) >= 5) {
 } else if (bmd_performed) {
   cat("Too few valid BMDs for pathway analysis\n")
 }
+
 write_json(list(
   treatment              = opt$treatment,
   control                = opt$control,
   total_genes_final      = nrow(final_counts),
   total_samples_final    = ncol(final_counts),
   dose_levels            = length(unique(dose_vec)),
+  tested_doses           = sort(unique(as.numeric(dose_vec))),
   genes_selected         = n_selected,
   models_fitted          = n_fitted,
   batch_corrected        = FALSE,
+  batch_adjusted_dromics = batch_adjusted_dromics,
   batch_corrected_pca    = batch_corrected_pca,
   pca_outliers_flagged   = length(pca_result$outliers),
+  pathway_universe       = opt$pathway_universe,
+  use_msigdb             = isTRUE(opt$use_msigdb),
+  include_c2_cgp         = isTRUE(opt$include_c2_cgp),
   bmd_performed          = bmd_performed,
   bmd_summary            = if (bmd_performed) bmd_summary else NULL,
   model_quality          = if (exists("model_quality_summary")) model_quality_summary else NULL,
   tpod_performed         = tpod_performed,
   tpod_summary           = if (tpod_performed) tpod_summary else NULL,
   n_pathways_tested      = n_pathways_pass
-), file.path(opt$outdir, "dromics_summary.json"), pretty = TRUE, auto_unbox = TRUE)
+), file.path(opt$outdir, "dromics_summary.json"), pretty = TRUE, auto_unbox = TRUE, na = "null")
+
+writeLines(capture.output(sessionInfo()), file.path(opt$outdir, "sessionInfo.txt"))
 
 cat("\n=== DRomics Complete ===\n")

@@ -1,0 +1,1302 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "dili_steatosis_cholestasis",
+  "pack_version": "1.0.0",
+  "title": "Hepatic Steatosis & Cholestasis AOP Network",
+  "endpoint_category": "Hepatotoxicity / DILI",
+  "aop_wiki_ids": [
+    "AOP:34",
+    "AOP:57",
+    "AOP:58",
+    "AOP:61",
+    "AOP:27"
+  ],
+  "description": "MIT-clean exploratory AOP network covering LXR/SREBP-1c-driven de novo lipogenesis, fatty acid beta-oxidation impairment, BSEP/FXR cholestatic adaptation, bile acid metabolism, and general ER/oxidative/apoptotic cellular stress.",
+  "is_template": false,
+  "provenance": {
+    "authors": [
+      "ARACRA Curation"
+    ],
+    "license": "MIT",
+    "references": [
+      "OECD AOP-Wiki AOP:27, AOP:34, AOP:57, AOP:58, AOP:61",
+      "Vinken M. et al. (2013) Arch Toxicol 87:1653-1671",
+      "Mellor C.L. et al. (2016) Crit Rev Toxicol 46:445-464",
+      "Tonelli C. et al. (2018) Antioxid Redox Signal 29:1727-1745",
+      "Chiang J.Y.L. & Ferrell J.M. (2020) Hepatology 72:1844-1856"
+    ],
+    "notes": "Curated MIT-clean core HGNC symbols with zero KEGG dependencies. Optionally run scripts/build_aop_pack.R to attach Ensembl IDs via org.Hs.eg.db and/or expand declared Reactome/Hallmark/GO:BP source_bindings."
+  },
+  "applicability_domain": {
+    "species": "Homo sapiens",
+    "recommended_models": [
+      "PHH",
+      "HepaRG",
+      "3D liver spheroids"
+    ],
+    "caution_models": [
+      "HepG2 (low CYP and bile-acid transporter expression)"
+    ],
+    "supported_platforms": [
+      "rnaseq",
+      "temposeq"
+    ],
+    "recommended_exposure_hours": [
+      24,
+      72
+    ],
+    "max_cytotoxicity_pct": 50.0,
+    "requires_metabolic_competence": false
+  },
+  "branches": [
+    {
+      "id": "STEATOSIS",
+      "label": "Lipogenesis & Beta-Oxidation Imbalance",
+      "color": "#d97706",
+      "role": "specific"
+    },
+    {
+      "id": "CHOLESTASIS",
+      "label": "Bile Acid Transport & FXR Adaptive Response",
+      "color": "#2563eb",
+      "role": "specific"
+    },
+    {
+      "id": "CELL_STRESS",
+      "label": "ER / Oxidative Stress & Apoptosis",
+      "color": "#dc2626",
+      "role": "stress_reference"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "MIE_LXR_SREBF1",
+      "aop_wiki_ke_id": "MIE:167",
+      "label": "Activation, LXRalpha / SREBP-1c",
+      "node_type": "MIE",
+      "branch_id": "STEATOSIS",
+      "biological_level": "molecular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "regulon",
+      "expected_direction": "regulon_signed",
+      "source_bindings": [
+        {
+          "source": "inline_regulon",
+          "regulators": [
+            "NR1H3",
+            "SREBF1"
+          ],
+          "citation": "Mellor et al. (2016); Repa et al. (2000)"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "FASN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACACA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SCD",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SREBF1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACLY",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ELOVL6",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "THRSP",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCA1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCG5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCG8",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MYLIP",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PNPLA3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PLIN2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CD36",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "LPL",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "APOE",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "NR1H3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "INSIG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MID1IP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GPAM",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DGAT2",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_DNL_LIPOGENESIS",
+      "aop_wiki_ke_id": "KE:1194",
+      "label": "De novo Lipogenesis & TG Synthesis",
+      "node_type": "KE",
+      "branch_id": "STEATOSIS",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_FATTY_ACYL_COA_BIOSYNTHESIS"
+        },
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_TRIGLYCERIDE_BIOSYNTHESIS"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "FASN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACACA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACACB",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACLY",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SCD",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ELOVL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ELOVL2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ELOVL5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ELOVL6",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FADS1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FADS2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GPAM",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GPAT4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AGPAT2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "LPIN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "LPIN2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DGAT1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DGAT2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MOGAT1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACSL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACSL3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACSL4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACSL5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ME1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_FAO_IMPAIRMENT",
+      "aop_wiki_ke_id": "KE:1330",
+      "label": "Fatty Acid Beta-Oxidation",
+      "node_type": "KE",
+      "branch_id": "STEATOSIS",
+      "biological_level": "organelle",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_MITOCHONDRIAL_FATTY_ACID_BETA_OXIDATION"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "CPT1A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CPT2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC25A20",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACOX1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACADM",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACADL",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACADVL",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACADS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HADHA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HADHB",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "EHHADH",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACAA1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACAA2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ECH1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ECHS1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DECR1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PPARA",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HMGCS2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BDH1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACADSB",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ETFDH",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC22A5",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "AO_STEATOSIS",
+      "aop_wiki_ke_id": "AO:459",
+      "label": "Hepatic Steatosis",
+      "node_type": "AO",
+      "branch_id": "STEATOSIS",
+      "biological_level": "organ",
+      "layer_role": "apical_outcome",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Apical histopathological lipid accumulation endpoint.",
+      "genes": []
+    },
+    {
+      "id": "MIE_BSEP_INHIB",
+      "aop_wiki_ke_id": "MIE:24",
+      "label": "Inhibition, BSEP (ABCB11)",
+      "node_type": "MIE",
+      "branch_id": "CHOLESTASIS",
+      "biological_level": "molecular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Direct transport inhibition of ABCB11 protein; inferred downstream via FXR adaptive signaling and bile acid metabolism.",
+      "genes": []
+    },
+    {
+      "id": "KE_FXR_ADAPTIVE",
+      "aop_wiki_ke_id": "KE:1492",
+      "label": "FXR/SHP Bile Acid Adaptive Response",
+      "node_type": "KE",
+      "branch_id": "CHOLESTASIS",
+      "biological_level": "cellular",
+      "layer_role": "adaptive_response",
+      "transcriptomic_measurable": true,
+      "binding_type": "regulon",
+      "expected_direction": "regulon_signed",
+      "source_bindings": [
+        {
+          "source": "inline_regulon",
+          "regulators": [
+            "NR1H4"
+          ],
+          "citation": "Chiang & Ferrell (2020); Vinken et al. (2013)"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "NR0B2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FGF19",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCB11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCB4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC51A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC51B",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCC2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCC3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "UGT2B4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SULT2A1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYP3A4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "KNG1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "INSIG2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYP7A1",
+          "ensembl_id": null,
+          "weight": -1.0
+        },
+        {
+          "gene_symbol": "CYP8B1",
+          "ensembl_id": null,
+          "weight": -1.0
+        },
+        {
+          "gene_symbol": "SLC10A1",
+          "ensembl_id": null,
+          "weight": -1.0
+        },
+        {
+          "gene_symbol": "SLCO1B1",
+          "ensembl_id": null,
+          "weight": -1.0
+        },
+        {
+          "gene_symbol": "SLCO1B3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HNF4A",
+          "ensembl_id": null,
+          "weight": -1.0
+        },
+        {
+          "gene_symbol": "APOA1",
+          "ensembl_id": null,
+          "weight": -1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_BILE_ACID_METAB",
+      "aop_wiki_ke_id": "KE:1493",
+      "label": "Bile Acid Synthesis & Transport",
+      "node_type": "KE",
+      "branch_id": "CHOLESTASIS",
+      "biological_level": "cellular",
+      "layer_role": "specific_mechanism",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "C2",
+          "subcollection": "CP:REACTOME",
+          "gs_name": "REACTOME_BILE_ACID_AND_BILE_SALT_METABOLISM"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "CYP7A1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYP8B1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYP27A1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYP7B1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HSD3B7",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AKR1D1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AKR1C4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC27A5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BAAT",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AMACR",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ACOX2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HSD17B4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SCP2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCB11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCB4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCC2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCC3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCC4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC10A1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC51A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC51B",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ATP8B1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "AO_CHOLESTASIS",
+      "aop_wiki_ke_id": "AO:1029",
+      "label": "Cholestatic Liver Injury",
+      "node_type": "AO",
+      "branch_id": "CHOLESTASIS",
+      "biological_level": "organ",
+      "layer_role": "apical_outcome",
+      "transcriptomic_measurable": false,
+      "non_transcriptional_reason": "Apical histopathological / clinical bile-acid injury endpoint.",
+      "genes": []
+    },
+    {
+      "id": "KE_ER_STRESS_UPR",
+      "aop_wiki_ke_id": "KE:1510",
+      "label": "ER Stress / Unfolded Protein Response",
+      "node_type": "KE",
+      "branch_id": "CELL_STRESS",
+      "biological_level": "organelle",
+      "layer_role": "general_stress_cytotoxicity",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "H",
+          "gs_name": "HALLMARK_UNFOLDED_PROTEIN_RESPONSE"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "HSPA5",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DDIT3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ATF4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ATF3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "XBP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "EIF2AK3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HERPUD1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DNAJB9",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HYOU1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PDIA4",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PDIA6",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CALR",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CANX",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HSP90B1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ASNS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TRIB3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SESN2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PPP1R15A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "EDEM1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SEC61A1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ERO1A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SYVN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "OS9",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DERL1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_OX_STRESS_NRF2",
+      "aop_wiki_ke_id": "KE:1392",
+      "label": "Oxidative Stress / NRF2-ARE Signaling",
+      "node_type": "KE",
+      "branch_id": "CELL_STRESS",
+      "biological_level": "cellular",
+      "layer_role": "general_stress_cytotoxicity",
+      "transcriptomic_measurable": true,
+      "binding_type": "regulon",
+      "expected_direction": "regulon_signed",
+      "source_bindings": [
+        {
+          "source": "inline_regulon",
+          "regulators": [
+            "NFE2L2"
+          ],
+          "citation": "Tonelli et al. (2018)"
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "NQO1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "HMOX1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GCLC",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GCLM",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TXNRD1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SRXN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GSR",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SLC7A11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GSTA1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GSTA2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GSTM1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MGST1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PRDX1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GPX2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AKR1C1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AKR1C2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AKR1C3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AKR1B10",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FTL",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FTH1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "G6PD",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PGD",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SQSTM1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "ABCC1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "EPHX1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "KE_APOPTOSIS",
+      "aop_wiki_ke_id": "KE:1262",
+      "label": "Hepatocellular Apoptosis / p53 Death",
+      "node_type": "KE",
+      "branch_id": "CELL_STRESS",
+      "biological_level": "cellular",
+      "layer_role": "general_stress_cytotoxicity",
+      "transcriptomic_measurable": true,
+      "binding_type": "membership",
+      "source_bindings": [
+        {
+          "source": "msigdb",
+          "collection": "H",
+          "gs_name": "HALLMARK_APOPTOSIS",
+          "exclude_patterns": [
+            "^PSM[ABCD]\\d+$"
+          ]
+        }
+      ],
+      "genes": [
+        {
+          "gene_symbol": "BAX",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BBC3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PMAIP1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "FAS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TNFRSF10B",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CDKN1A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "GADD45A",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "MDM2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP7",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP8",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CASP9",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "APAF1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BID",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BCL2L11",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BAK1",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "CYCS",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DIABLO",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BIK",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BMF",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "TP53I3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "DDB2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "BTG2",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "AEN",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "PHLDA3",
+          "ensembl_id": null,
+          "weight": 1.0
+        },
+        {
+          "gene_symbol": "SESN1",
+          "ensembl_id": null,
+          "weight": 1.0
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "KER_1",
+      "aop_wiki_ker_id": "KER:194",
+      "source": "MIE_LXR_SREBF1",
+      "target": "KE_DNL_LIPOGENESIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_2",
+      "source": "KE_DNL_LIPOGENESIS",
+      "target": "KE_ER_STRESS_UPR",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_3",
+      "source": "KE_DNL_LIPOGENESIS",
+      "target": "AO_STEATOSIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_4",
+      "source": "KE_FAO_IMPAIRMENT",
+      "target": "KE_OX_STRESS_NRF2",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_5",
+      "source": "KE_FAO_IMPAIRMENT",
+      "target": "AO_STEATOSIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_6",
+      "source": "MIE_BSEP_INHIB",
+      "target": "KE_FXR_ADAPTIVE",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_7",
+      "source": "KE_FXR_ADAPTIVE",
+      "target": "KE_BILE_ACID_METAB",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_8",
+      "source": "KE_BILE_ACID_METAB",
+      "target": "KE_ER_STRESS_UPR",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    },
+    {
+      "id": "KER_9",
+      "source": "KE_BILE_ACID_METAB",
+      "target": "AO_CHOLESTASIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_10",
+      "source": "KE_ER_STRESS_UPR",
+      "target": "KE_APOPTOSIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "high"
+    },
+    {
+      "id": "KER_11",
+      "source": "KE_OX_STRESS_NRF2",
+      "target": "KE_APOPTOSIS",
+      "relationship": "leads_to",
+      "weight_of_evidence": "moderate"
+    }
+  ],
+  "genes_sha256": "a16ec61f483e3bd5cc87dc750d72d0dfbca2f32945c2b353d7ad5ad22e959778"
+}

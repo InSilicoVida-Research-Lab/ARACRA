@@ -4,6 +4,25 @@ nextflow.enable.dsl = 2
 
 def _totalCores    = Runtime.runtime.availableProcessors()
 
+// POSIX single-quote a value for safe interpolation into bash.
+def sq(val) { '\'' + (val == null ? '' : val.toString()).replace('\'', '\'\\\'\'') + '\'' }
+
+// Majority vote over per-sample featureCounts strand calls. UNKNOWN samples are
+// ignored; ties resolve to the lowest code so the result does not depend on order.
+def consensusStrand(calls) {
+    def known = calls.findAll { it != 'UNKNOWN' }
+    if (!known) {
+        log.warn 'Strandedness is UNKNOWN for every sample, counting as unstranded (0)'
+        return '0'
+    }
+    def tally  = known.countBy { it }
+    def winner = tally.max { a, b -> (a.value <=> b.value) ?: (b.key <=> a.key) }.key
+    if (tally.size() > 1) {
+        log.warn 'Samples disagree on strandedness ' + tally + ', using majority call ' + winner
+    }
+    return winner
+}
+
 // ── Direct analysis mode: skip straight to DESeq2/DRomics ──
 params.count_matrix     = null
 params.run_name         = null
@@ -14,9 +33,9 @@ params.run_dromics      = true
 params.fdr_strict       = 0.01
 params.fdr_relaxed      = 0.05
 params.log2fc_threshold = 1.0
-params.read_threshold   = 1000000
+params.read_threshold   = null   // null = 0 for TempO-Seq, 1000000 for RNA-seq
 params.dr_fdr           = 0.05
-params.dr_criterion     = "AIC"
+params.dr_criterion     = "AICc"
 params.perform_bmd      = true
 params.bmd_bootstrap    = false
 params.dr_select_method = "quadratic"
@@ -42,11 +61,21 @@ params.bmd_extrap_filter   = false   // flag only by default; true = also remove
 params.pathway_min_coverage = 20.0   // coverage-gated tPOD threshold (%); does not affect the NTP 2018 tPOD
 params.fold_change_min     = 0.0
 params.use_msigdb          = true
+params.include_c2_cgp      = false
+params.pathway_universe    = "measured"
+params.batch_adjust_dromics = false
+
+// ── Expression filtering / QC / design ──
+params.cpm_thresh          = 1.0
+params.min_prop            = 0.75
+params.deseq2_design_mode  = "auto"
+params.qc_mode             = "auto"
 
 // ── Aligner selection: "star" or "hisat2" ──
 params.aligner          = "star"
 params.hisat2_index     = "${HOME}/databases/hg38_reference/hisat2_index_hg38/genome_tran"
 params.run_hisat2       = false
+params.star_shared_memory = true   // false = each STAR task loads its own genome (clusters)
 params.run_qualimap     = false
 params.run_salmon_pseudo = false
 
@@ -65,6 +94,8 @@ def run_base = params.run_name ? "${params.outdir}/runs/${params.run_name}" : pa
 def use_star   = (params.aligner == "star")
 def use_hisat2 = (params.aligner == "hisat2")
 def is_temposeq = (params.platform == "temposeq")
+def use_shm    = (params.star_shared_memory == true || params.star_shared_memory == "true")
+def effective_read_thresh = (params.read_threshold != null) ? params.read_threshold : (is_temposeq ? 0 : 1000000)
 
 log.info """
 ╔══════════════════════════════════════════════════════════╗
@@ -86,9 +117,9 @@ ${!params.fastq_dir && !params.trimmed_dir && !direct_mode ? '║  FASTQ source 
 ║    Download       : 1 core × 3 parallel (network-bound)
 ║    Fastp          : 1 core × ${Math.max(1, _totalCores - 1)} parallel
 ║    FastQ Screen   : 2 cores (independent)
-║    ${params.aligner.toUpperCase().padRight(5)}         : ${Math.max(2, (int)(_totalCores / 2))} cores × 2 parallel${use_star ? ' (shared memory)' : ''}
+║    ${params.aligner.toUpperCase().padRight(5)}         : ${Math.max(2, (int)(_totalCores / 2))} cores × 2 parallel${use_star && use_shm ? ' (shared memory)' : ''}
 ║    Post-align QC  : 1 core × ${Math.max(1, _totalCores - 2)} parallel
-║    Final steps    : ${_totalCores} cores
+║    Final steps    : ${params.final_cpus ?: _totalCores} cores
 ╠══════════════════════════════════════════════════════════╣
 ║  Steps enabled:
 ║   1.  Download SRA       : ${params.run_download}
@@ -129,24 +160,7 @@ process PARSE_METADATA {
 
     script:
     """
-    #!/usr/bin/env python3
-    import openpyxl, csv
-    wb = openpyxl.load_workbook("${metadata}", read_only=True)
-    ws = wb.active
-    rows = list(ws.iter_rows(values_only=True))
-    header = [str(h).strip() for h in rows[0]]
-    sample_col = 0
-    for i, h in enumerate(header):
-        if 'sample' in h.lower() or 'srr' in h.lower():
-            sample_col = i; break
-    with open("sample_ids.txt","w") as fi, open("metadata.csv","w",newline="") as fc:
-        w = csv.writer(fc); w.writerow(header)
-        for row in rows[1:]:
-            if row[sample_col] is not None:
-                sid = str(row[sample_col]).strip()
-                if sid:
-                    fi.write(sid+"\\n")
-                    w.writerow([str(v).strip() if v else "" for v in row])
+    python3 ${sq(projectDir)}/scripts/parse_metadata.py --input ${sq(metadata.name)} --out_ids sample_ids.txt --out_csv metadata.csv
     """
 }
 
@@ -164,22 +178,23 @@ process DOWNLOAD_SRA {
 
     script:
     def cores = Math.max(2, task.cpus)
+    def sid   = sq(sample_id)
     if (params.layout == "PE")
         """
-        prefetch ${sample_id} --max-size 50G
-        fasterq-dump --split-3 ${sample_id} --threads ${cores} --progress --temp . --mem ${task.memory.toMega()}M
-        pigz -p ${cores} ${sample_id}_1.fastq ${sample_id}_2.fastq 2>/dev/null || \
-            gzip ${sample_id}_1.fastq ${sample_id}_2.fastq
-        rm -rf ${sample_id}/ ${sample_id}.fastq
+        prefetch ${sid} --max-size 50G
+        fasterq-dump --split-3 ${sid} --threads ${cores} --progress --temp . --mem ${task.memory.toMega()}M
+        pigz -p ${cores} ${sid}_1.fastq ${sid}_2.fastq 2>/dev/null || \
+            gzip ${sid}_1.fastq ${sid}_2.fastq
+        rm -rf ${sid}/ ${sid}.fastq
         """
     else
         """
-        prefetch ${sample_id} --max-size 50G
-        fasterq-dump --split-3 ${sample_id} --threads ${cores} --progress --temp . --mem ${task.memory.toMega()}M
-        [ -f ${sample_id}_1.fastq ] && [ ! -f ${sample_id}_2.fastq ] && \
-            mv ${sample_id}_1.fastq ${sample_id}.fastq
-        pigz -p ${cores} ${sample_id}.fastq 2>/dev/null || gzip ${sample_id}.fastq
-        rm -rf ${sample_id}/
+        prefetch ${sid} --max-size 50G
+        fasterq-dump --split-3 ${sid} --threads ${cores} --progress --temp . --mem ${task.memory.toMega()}M
+        [ -f ${sid}_1.fastq ] && [ ! -f ${sid}_2.fastq ] && \
+            mv ${sid}_1.fastq ${sid}.fastq
+        pigz -p ${cores} ${sid}.fastq 2>/dev/null || gzip ${sid}.fastq
+        rm -rf ${sid}/
         """
 }
 
@@ -196,16 +211,17 @@ process FASTP {
     path("${sample_id}_fastp.json"),                    emit: json
 
     script:
+    def sid = sq(sample_id)
     if (params.layout == "PE")
         """
         fastp -i ${reads[0]} -I ${reads[1]} \
-            -o ${sample_id}_trimmed_1.fastq.gz -O ${sample_id}_trimmed_2.fastq.gz \
-            -h ${sample_id}_fastp.html -j ${sample_id}_fastp.json --thread ${task.cpus}
+            -o ${sid}_trimmed_1.fastq.gz -O ${sid}_trimmed_2.fastq.gz \
+            -h ${sid}_fastp.html -j ${sid}_fastp.json --thread ${task.cpus}
         """
     else
         """
-        fastp -i ${reads[0]} -o ${sample_id}_trimmed.fastq.gz \
-            -h ${sample_id}_fastp.html -j ${sample_id}_fastp.json --thread ${task.cpus}
+        fastp -i ${reads[0]} -o ${sid}_trimmed.fastq.gz \
+            -h ${sid}_fastp.html -j ${sid}_fastp.json --thread ${task.cpus}
         """
 }
 
@@ -224,7 +240,7 @@ process FASTQ_SCREEN {
 
     script:
     """
-    fastq_screen --conf ${params.fastq_screen_conf} --aligner bowtie2 \
+    fastq_screen --conf ${sq(params.fastq_screen_conf)} --aligner bowtie2 \
         --threads ${task.cpus} --outdir . ${reads[0]}
     """
 }
@@ -239,8 +255,8 @@ process STAR_LOAD_GENOME {
 
     script:
     """
-    STAR --genomeDir ${params.star_index} --genomeLoad Remove 2>/dev/null || true
-    STAR --genomeDir ${params.star_index} --genomeLoad LoadAndExit
+    STAR --genomeDir ${sq(params.star_index)} --genomeLoad Remove 2>/dev/null || true
+    STAR --genomeDir ${sq(params.star_index)} --genomeLoad LoadAndExit
     """
 }
 
@@ -252,7 +268,7 @@ process STAR_REMOVE_GENOME {
 
     script:
     """
-    STAR --genomeDir ${params.star_index} --genomeLoad Remove
+    STAR --genomeDir ${sq(params.star_index)} --genomeLoad Remove
     """
 }
 
@@ -277,16 +293,19 @@ process STAR_ALIGN {
     script:
     def read_files = (params.layout == "PE") ? "${reads[0]} ${reads[1]}" : "${reads[0]}"
     def read_cmd   = reads[0].name.endsWith('.gz') ? "--readFilesCommand zcat" : ""
+    def shm        = (params.star_shared_memory == true || params.star_shared_memory == "true")
+    def genome_load = shm ? "LoadAndKeep" : "NoSharedMemory"
+    def sid        = sq(sample_id)
     """
     STAR --runThreadN ${task.cpus} \
-        --genomeDir ${params.star_index} \
-        --genomeLoad LoadAndKeep \
+        --genomeDir ${sq(params.star_index)} \
+        --genomeLoad ${genome_load} \
         --readFilesIn ${read_files} ${read_cmd} \
-        --outFileNamePrefix ${sample_id}_ \
+        --outFileNamePrefix ${sid}_ \
         --outSAMtype BAM SortedByCoordinate \
         --outSAMunmapped Within \
         --quantMode GeneCounts \
-        --limitBAMsortRAM ${params.star_ram}
+        --limitBAMsortRAM ${sq(params.star_ram)}
     """
 }
 
@@ -303,7 +322,7 @@ process QC_OUTLIER_CHECK {
 
     script:
     """
-    python3 ${projectDir}/scripts/qc_outlier_check.py \
+    python3 ${sq(projectDir)}/scripts/qc_outlier_check.py \
         --star_dir . \
         --outdir   . \
         --aligner  ${aligner_type}
@@ -327,14 +346,16 @@ process QC_EXPRESSION_CHECK {
 
     script:
     """
-    Rscript ${projectDir}/scripts/run_qc_check.R \
+    Rscript ${sq(projectDir)}/scripts/run_qc_check.R \
         --counts    ${count_matrix} \
         --metadata  ${metadata} \
-        --treatment "${params.treatment}" \
-        --control   "${params.control}" \
+        --treatment ${sq(params.treatment)} \
+        --control   ${sq(params.control)} \
         --outdir    . \
-        --read_thresh ${params.read_threshold} \
-        --mode      "deseq2"
+        --cpm_thresh ${sq(params.cpm_thresh)} \
+        --min_prop  ${sq(params.min_prop)} \
+        --read_thresh ${sq(effective_read_thresh)} \
+        --mode      ${sq(params.qc_mode)}
     """
 }
 
@@ -358,13 +379,14 @@ process HISAT2_ALIGN {
     script:
     def read_input = (params.layout == "PE") ? "-1 ${reads[0]} -2 ${reads[1]}" : "-U ${reads[0]}"
     def sort_mb    = Math.max(200, (int)((task.memory.toMega() * 0.3) / task.cpus))
+    def sid        = sq(sample_id)
     """
-    hisat2 -x ${params.hisat2_index} \
+    hisat2 -x ${sq(params.hisat2_index)} \
         ${read_input} \
         -p ${task.cpus} --dta --no-unal \
-        --summary-file ${sample_id}_align_summary.txt \
+        --summary-file ${sid}_align_summary.txt \
     | samtools sort -@ ${task.cpus} -m ${sort_mb}M \
-        -T ${sample_id}_tmp -o ${sample_id}_sorted.bam
+        -T ${sid}_tmp -o ${sid}_sorted.bam
     """
 }
 
@@ -392,7 +414,7 @@ process SAMTOOLS_FLAGSTAT {
 
     script:
     """
-    samtools flagstat ${bam} > ${sample_id}_flagstat.txt
+    samtools flagstat ${bam} > ${sq(sample_id)}_flagstat.txt
     """
 }
 
@@ -406,7 +428,7 @@ process SAMTOOLS_IDXSTATS {
 
     script:
     """
-    samtools idxstats ${bam} > ${sample_id}_idxstats.txt
+    samtools idxstats ${bam} > ${sq(sample_id)}_idxstats.txt
     """
 }
 
@@ -422,25 +444,40 @@ process INFER_STRANDEDNESS {
     tuple val(sample_id), env(STRAND_SALMON),                    emit: strand_salmon
 
     script:
+    def report    = sq(sample_id) + '_strandedness.txt'
+    def rev_lib   = params.layout == 'PE' ? 'ISR' : 'SR'
+    def fwd_lib   = params.layout == 'PE' ? 'ISF' : 'SF'
+    def unstr_lib = params.layout == 'PE' ? 'IU' : 'U'
     """
-    infer_experiment.py -r ${params.housekeeping_bed} -i ${bam} > ${sample_id}_strandedness.txt
+    infer_experiment.py -r ${sq(params.housekeeping_bed)} -i ${bam} > ${report}
 
-    FRAC_REVERSE=\$(grep '+-,-+' ${sample_id}_strandedness.txt | awk '{print \$NF}')
-    FRAC_FORWARD=\$(grep '++,--' ${sample_id}_strandedness.txt | awk '{print \$NF}')
-
-    if (( \$(echo "\$FRAC_REVERSE > 0.75" | bc -l) )); then
-        STRAND_FEATURECOUNTS="2"
-        STRAND_SALMON="${params.layout == 'PE' ? 'ISR' : 'SR'}"
-    elif (( \$(echo "\$FRAC_FORWARD > 0.75" | bc -l) )); then
-        STRAND_FEATURECOUNTS="1"
-        STRAND_SALMON="${params.layout == 'PE' ? 'ISF' : 'SF'}"
-    else
-        STRAND_FEATURECOUNTS="0"
-        STRAND_SALMON="IU"
+    if ! grep -qE 'Fraction of reads|Unknown Data type' ${report}; then
+        echo "ERROR: infer_experiment.py output has no 'Fraction of reads' lines:" >&2
+        cat ${report} >&2
+        exit 1
     fi
 
-    echo "featureCounts_strand=\$STRAND_FEATURECOUNTS" >> ${sample_id}_strandedness.txt
-    echo "salmon_libtype=\$STRAND_SALMON" >> ${sample_id}_strandedness.txt
+    # Single-end lines read ++,-- / +-,-+ and paired-end lines read 1++,1--,2+-,2-+ / 1+-,1-+,2++,2--
+    FRAC_REVERSE=\$(grep -E '"(1\\+-,1-\\+,2\\+\\+,2--|\\+-,-\\+)"' ${report} | awk '{print \$NF}' || true)
+    FRAC_FORWARD=\$(grep -E '"(1\\+\\+,1--,2\\+-,2-\\+|\\+\\+,--)"' ${report} | awk '{print \$NF}' || true)
+
+    CALL=\$(awk -v r="\$FRAC_REVERSE" -v f="\$FRAC_FORWARD" 'BEGIN {
+        num = "^[0-9]*[.]?[0-9]+\$"
+        if (r !~ num || f !~ num || r + f <= 0) print "unknown"
+        else if (r + 0 > 0.75) print "reverse"
+        else if (f + 0 > 0.75) print "forward"
+        else print "unstranded"
+    }')
+
+    case "\$CALL" in
+        (reverse)    STRAND_FEATURECOUNTS="2";       STRAND_SALMON="${rev_lib}" ;;
+        (forward)    STRAND_FEATURECOUNTS="1";       STRAND_SALMON="${fwd_lib}" ;;
+        (unstranded) STRAND_FEATURECOUNTS="0";       STRAND_SALMON="${unstr_lib}" ;;
+        (*)          STRAND_FEATURECOUNTS="UNKNOWN"; STRAND_SALMON="${unstr_lib}" ;;
+    esac
+
+    echo "featureCounts_strand=\$STRAND_FEATURECOUNTS" >> ${report}
+    echo "salmon_libtype=\$STRAND_SALMON" >> ${report}
     """
 }
 
@@ -454,7 +491,7 @@ process GENEBODY_COVERAGE_HK {
 
     script:
     """
-    geneBody_coverage.py -r ${params.housekeeping_bed} -i ${bam} -o ${sample_id}_hk_coverage
+    geneBody_coverage.py -r ${sq(params.housekeeping_bed)} -i ${bam} -o ${sq(sample_id)}_hk_coverage
     """
 }
 
@@ -468,7 +505,7 @@ process GENEBODY_COVERAGE_FULL {
 
     script:
     """
-    geneBody_coverage.py -r ${params.bed} -i ${bam} -o ${sample_id}_full_coverage
+    geneBody_coverage.py -r ${sq(params.bed)} -i ${bam} -o ${sq(sample_id)}_full_coverage
     """
 }
 
@@ -482,7 +519,7 @@ process READ_DISTRIBUTION {
 
     script:
     """
-    read_distribution.py -r ${params.bed} -i ${bam} > ${sample_id}_read_dist.txt
+    read_distribution.py -r ${sq(params.bed)} -i ${bam} > ${sq(sample_id)}_read_dist.txt
     """
 }
 
@@ -503,8 +540,8 @@ process PICARD_RNA_METRICS {
     def ps = (strand == "2") ? "SECOND_READ_TRANSCRIPTION_STRAND" :
              (strand == "1") ? "FIRST_READ_TRANSCRIPTION_STRAND" : "NONE"
     """
-    picard CollectRnaSeqMetrics I=${bam} O=${sample_id}_rnaseq_metrics.txt \
-        REF_FLAT=${params.refflat} STRAND=${ps} CHART_OUTPUT=${sample_id}_coverage.pdf
+    picard CollectRnaSeqMetrics I=${bam} O=${sq(sample_id)}_rnaseq_metrics.txt \
+        REF_FLAT=${sq(params.refflat)} STRAND=${ps} CHART_OUTPUT=${sq(sample_id)}_coverage.pdf
     """
 }
 
@@ -526,7 +563,7 @@ process QUALIMAP_BAMQC {
     """
     unset DISPLAY
     qualimap bamqc -bam ${bam} -nt ${task.cpus} \
-        -outdir ${sample_id}_bamqc -outformat HTML \
+        -outdir ${sq(sample_id)}_bamqc -outformat HTML \
         ${mem}
     """
 }
@@ -550,8 +587,8 @@ process QUALIMAP_RNASEQ {
                    (strand == "1") ? "strand-specific-forward" : "non-strand-specific"
     """
     unset DISPLAY
-    qualimap rnaseq -bam ${bam} -gtf ${params.gtf} \
-        -outdir ${sample_id}_rnaseq -outformat HTML \
+    qualimap rnaseq -bam ${bam} -gtf ${sq(params.gtf)} \
+        -outdir ${sq(sample_id)}_rnaseq -outformat HTML \
         -p ${protocol} ${pe_flag} \
         ${mem}
     """
@@ -566,13 +603,13 @@ process SALMON_PSEUDO {
     tuple val(sample_id), path(reads)
 
     output:
-    path("${sample_id}_quant"), emit: quant_dir
+    path("${sample_id}_salmon_pseudo_quant"), emit: quant_dir
 
     script:
     def ri = (params.layout == "PE") ? "-1 ${reads[0]} -2 ${reads[1]}" : "-r ${reads[0]}"
     """
-    salmon quant -i ${params.salmon_index} -l A ${ri} \
-        -o ${sample_id}_quant --threads ${task.cpus} \
+    salmon quant -i ${sq(params.salmon_index)} -l A ${ri} \
+        -o ${sq(sample_id)}_salmon_pseudo_quant --threads ${task.cpus} \
         --validateMappings --gcBias --seqBias
     """
 }
@@ -591,11 +628,11 @@ process MERGE_SALMON_PSEUDO {
 
     script:
     """
-    #!/usr/bin/env python3
-    import os, csv, glob, json
+    python3 - ${sq(params.tx2gene ?: '')} ${sq(params.gtf)} <<'PYEOF'
+    import os, sys, csv, glob, json
 
-    qfiles  = sorted(glob.glob("*_quant/quant.sf"))
-    samples = [os.path.basename(os.path.dirname(f)).replace("_quant","") for f in qfiles]
+    qfiles  = sorted(glob.glob("*_salmon_pseudo_quant/quant.sf"))
+    samples = [os.path.basename(os.path.dirname(f))[:-len("_salmon_pseudo_quant")] for f in qfiles]
 
     tpm, cts = {}, {}
     for qf, s in zip(qfiles, samples):
@@ -612,10 +649,10 @@ process MERGE_SALMON_PSEUDO {
             for tx in sorted(data): w.writerow([tx]+[data[tx].get(s,0) for s in samples])
 
     tx2gene_candidates = []
-    explicit = "${params.tx2gene}"
+    explicit, gtf = sys.argv[1], sys.argv[2]
     if explicit and explicit != "null":
         tx2gene_candidates.append(explicit)
-    tx2gene_candidates.append("${params.gtf}".replace(".gtf","") + "/../tx2gene.csv")
+    tx2gene_candidates.append(os.path.join(os.path.dirname(gtf), "tx2gene.csv"))
     tx2gene_candidates.append(os.path.expanduser("~/databases/hg38_reference/tx2gene.csv"))
 
     tx2gene = {}
@@ -646,6 +683,7 @@ process MERGE_SALMON_PSEUDO {
 
     print(f"Salmon pseudo: {len(tpm)} transcripts x {len(samples)} samples")
     if tx2gene: print(f"Gene-level: {len(gene_cts)} genes")
+    PYEOF
     """
 }
 
@@ -665,8 +703,8 @@ process FEATURECOUNTS {
     script:
     def pe_flag = (params.layout == "PE") ? "-p --countReadPairs" : ""
     """
-    featureCounts -a ${params.gtf} -o gene_counts.txt \
-        -T ${task.cpus} -s ${strand} ${pe_flag} *.bam
+    featureCounts -a ${sq(params.gtf)} -o gene_counts.txt \
+        -T ${task.cpus} -s ${sq(strand)} ${pe_flag} *.bam
     """
 }
 
@@ -679,13 +717,13 @@ process SALMON_QUANT {
     tuple val(sample_id), path(reads)
     val libtype
 
-    output: path("${sample_id}_quant"), emit: quant_dir
+    output: path("${sample_id}_salmon_quant"), emit: quant_dir
 
     script:
     def ri = (params.layout == "PE") ? "-1 ${reads[0]} -2 ${reads[1]}" : "-r ${reads[0]}"
     """
-    salmon quant -i ${params.salmon_index} -l ${libtype} ${ri} \
-        -o ${sample_id}_quant --threads ${task.cpus} --validateMappings
+    salmon quant -i ${sq(params.salmon_index)} -l ${sq(libtype)} ${ri} \
+        -o ${sq(sample_id)}_salmon_quant --threads ${task.cpus} --validateMappings
     """
 }
 
@@ -703,20 +741,23 @@ process MAKE_COUNT_MATRIX {
 
     script:
     """
-    #!/usr/bin/env python3
-    import csv, re, shutil
-    with open("${counts_file}") as fh, open("gene_count_matrix.csv","w",newline="") as out:
+    python3 - ${sq(counts_file.name)} ${sq(metadata_csv.name)} <<'PYEOF'
+    import csv, os, re, shutil, sys
+    counts_file, metadata_csv = sys.argv[1], sys.argv[2]
+    suffix = re.compile(r'(_Aligned\\.sortedByCoord\\.out|_Aligned\\.out|_sorted)?\\.bam\$', re.IGNORECASE)
+    with open(counts_file) as fh, open("gene_count_matrix.csv","w",newline="") as out:
         w = csv.writer(out)
         for line in fh:
             if line.startswith("#"): continue
             parts = line.strip().split("\\t")
             if parts[0] == "Geneid":
-                samples = [re.sub(r'_Aligned.*','',c.split("/")[-1]) for c in parts[6:]]
+                samples = [suffix.sub('', os.path.basename(c)) for c in parts[6:]]
                 w.writerow(["gene_id"] + samples)
             else:
                 w.writerow([parts[0]] + parts[6:])
-    shutil.copy("${metadata_csv}","sample_metadata.csv")
+    shutil.copy(metadata_csv,"sample_metadata.csv")
     print(f"Count matrix: {len(samples)} samples")
+    PYEOF
     """
 }
 
@@ -731,10 +772,10 @@ process MERGE_SALMON {
 
     script:
     """
-    #!/usr/bin/env python3
+    python3 - <<'PYEOF'
     import os, csv, glob
-    qfiles  = sorted(glob.glob("*_quant/quant.sf"))
-    samples = [os.path.basename(os.path.dirname(f)).replace("_quant","") for f in qfiles]
+    qfiles  = sorted(glob.glob("*_salmon_quant/quant.sf"))
+    samples = [os.path.basename(os.path.dirname(f))[:-len("_salmon_quant")] for f in qfiles]
     tpm, cts = {}, {}
     for qf, s in zip(qfiles, samples):
         with open(qf) as fh:
@@ -747,6 +788,7 @@ process MERGE_SALMON {
             w = csv.writer(f); w.writerow(["transcript_id"]+samples)
             for tx in sorted(data): w.writerow([tx]+[data[tx].get(s,0) for s in samples])
     print(f"Salmon: {len(tpm)} transcripts x {len(samples)} samples")
+    PYEOF
     """
 }
 
@@ -782,17 +824,20 @@ process DESEQ2_ANALYSIS {
 
     script:
     """
-    Rscript ${projectDir}/scripts/run_deseq2.R \
+    Rscript ${sq(projectDir)}/scripts/run_deseq2.R \
         --counts      ${count_matrix} \
         --metadata    ${metadata} \
-        --treatment   "${params.treatment}" \
-        --control     "${params.control}" \
+        --treatment   ${sq(params.treatment)} \
+        --control     ${sq(params.control)} \
         --outdir      . \
-        --fdr_strict  ${params.fdr_strict} \
-        --fdr_relaxed ${params.fdr_relaxed} \
-        --log2fc      ${params.log2fc_threshold} \
-        --read_thresh ${params.read_threshold} \
-        --exclude_samples "${params.exclude_samples}"
+        --fdr_strict  ${sq(params.fdr_strict)} \
+        --fdr_relaxed ${sq(params.fdr_relaxed)} \
+        --log2fc      ${sq(params.log2fc_threshold)} \
+        --cpm_thresh  ${sq(params.cpm_thresh)} \
+        --min_prop    ${sq(params.min_prop)} \
+        --read_thresh ${sq(effective_read_thresh)} \
+        --design_mode ${sq(params.deseq2_design_mode)} \
+        --exclude_samples ${sq(params.exclude_samples)}
     """
 }
 
@@ -816,13 +861,13 @@ process ENRICHMENT_ANALYSIS {
 
     script:
     """
-    Rscript ${projectDir}/scripts/run_enrichment.R \
+    Rscript ${sq(projectDir)}/scripts/run_enrichment.R \
         --degs          Custom_Filtered_DEGs.csv \
         --all_results   All_Results.csv \
         --outdir        . \
-        --databases     "${params.enrich_databases}" \
-        --padj_cutoff   ${params.enrich_padj} \
-        --qvalue_cutoff ${params.enrich_qvalue}
+        --databases     ${sq(params.enrich_databases)} \
+        --padj_cutoff   ${sq(params.enrich_padj)} \
+        --qvalue_cutoff ${sq(params.enrich_qvalue)}
     """
 }
 
@@ -843,29 +888,36 @@ process DROMICS_ANALYSIS {
 
     script:
     """
-    Rscript ${projectDir}/scripts/run_dromics.R \
+    Rscript ${sq(projectDir)}/scripts/run_dromics.R \
         --counts    ${count_matrix} \
         --metadata  ${metadata} \
-        --treatment "${params.treatment}" \
-        --control   "${params.control}" \
+        --treatment ${sq(params.treatment)} \
+        --control   ${sq(params.control)} \
         --outdir    . \
-        --fdr       ${params.dr_fdr} \
-        --criterion "${params.dr_criterion}" \
-        --bmd       ${params.perform_bmd} \
-        --bootstrap ${params.bmd_bootstrap} \
-        --select_method "${params.dr_select_method}" \
-        --transfo_method "${params.dr_transfo_method}" \
-        --bmd_z     ${params.dr_bmd_z} \
-        --bmd_x     ${params.dr_bmd_x} \
-        --niter     ${params.dr_niter} \
-        --exclude_samples "${params.exclude_samples}" \
-        --bmdu_bmdl_ratio ${params.bmdu_bmdl_ratio} \
-        --bmd_max_dose_filter ${params.bmd_max_dose_filter} \
-        --bmd_extrap_factor ${params.bmd_extrap_factor} \
+        --fdr       ${sq(params.dr_fdr)} \
+        --criterion ${sq(params.dr_criterion)} \
+        --bmd       ${sq(params.perform_bmd)} \
+        --bootstrap ${sq(params.bmd_bootstrap)} \
+        --select_method ${sq(params.dr_select_method)} \
+        --transfo_method ${sq(params.dr_transfo_method)} \
+        --bmd_z     ${sq(params.dr_bmd_z)} \
+        --bmd_x     ${sq(params.dr_bmd_x)} \
+        --niter     ${sq(params.dr_niter)} \
+        --exclude_samples ${sq(params.exclude_samples)} \
+        --bmdu_bmdl_ratio ${sq(params.bmdu_bmdl_ratio)} \
+        --bmd_max_dose_filter ${sq(params.bmd_max_dose_filter)} \
+        --bmd_extrap_factor ${sq(params.bmd_extrap_factor)} \
         --bmd_extrap_filter ${(params.bmd_extrap_filter == true || params.bmd_extrap_filter == "true") ? 'TRUE' : 'FALSE'} \
-        --fold_change_min ${params.fold_change_min} \
-        --read_thresh ${params.read_threshold} \
-        --pathway_min_coverage ${params.pathway_min_coverage}
+        --fold_change_min ${sq(params.fold_change_min)} \
+        --cpm_thresh ${sq(params.cpm_thresh)} \
+        --min_prop ${sq(params.min_prop)} \
+        --read_thresh ${sq(effective_read_thresh)} \
+        --pathway_min_coverage ${sq(params.pathway_min_coverage)} \
+        --use_msigdb ${(params.use_msigdb == true || params.use_msigdb == "true") ? 'TRUE' : 'FALSE'} \
+        --include_c2_cgp ${(params.include_c2_cgp == true || params.include_c2_cgp == "true") ? 'TRUE' : 'FALSE'} \
+        --pathway_universe ${sq(params.pathway_universe)} \
+        --batch_adjust ${(params.batch_adjust_dromics == true || params.batch_adjust_dromics == "true") ? 'TRUE' : 'FALSE'} \
+        --n_cores ${task.cpus}
     """
 }
 
@@ -886,7 +938,7 @@ process PARSE_TEMPOSEQ_MANIFEST {
 
     script:
     """
-    python3 ${projectDir}/scripts/parse_temposeq_manifest.py \
+    python3 ${sq(projectDir)}/scripts/parse_temposeq_manifest.py \
         --manifest ${manifest} \
         --outdir .
     """
@@ -934,22 +986,35 @@ process TEMPOSEQ_STAR_ALIGN {
     path "${sample_id}_Log.final.out",                                             emit: log_final
 
     script:
-    def read_files = reads instanceof List ? reads.join(' ') : reads
+    def read_list  = reads instanceof List ? reads : [reads]
+    def read_files = read_list.join(' ')
+    def read_cmd   = read_list.every { it.name.endsWith('.gz') } ? '--readFilesCommand zcat' : ''
+    // Sense-strand primary alignments only: drop unmapped (4), reverse (16),
+    // secondary (256), supplementary (2048) and, for PE, mate 2 (128).
+    def exclude    = params.layout == 'PE' ? 2452 : 2324
+    def sid        = sq(sample_id)
+    def bam        = sid + '_Aligned.sortedByCoord.out.bam'
     """
     STAR --runThreadN ${task.cpus} \\
         --genomeDir ${index_dir} \\
-        --readFilesIn ${read_files} \\
-        --readFilesCommand zcat \\
+        --readFilesIn ${read_files} ${read_cmd} \\
         --outSAMtype BAM SortedByCoordinate \\
-        --outFileNamePrefix ${sample_id}_ \\
+        --outFileNamePrefix ${sid}_ \\
+        --alignEndsType EndToEnd \\
         --alignIntronMax 1 \\
         --outFilterMultimapNmax 1 \\
         --outFilterMismatchNmax 2 \\
         --outFilterMismatchNoverLmax 0.05 \\
         --outSAMattributes NH HI NM MD
 
-    samtools index ${sample_id}_Aligned.sortedByCoord.out.bam
-    samtools idxstats ${sample_id}_Aligned.sortedByCoord.out.bam > ${sample_id}_idxstats.tsv
+    samtools index ${bam}
+
+    samtools view -F ${exclude} ${bam} \\
+        | awk -F'\\t' -v OFS='\\t' '{ n[\$3]++ } END { for (p in n) print p, n[p] }' > sense_counts.tmp
+    # idxstats supplies the full probe list so probes with no reads stay as zeros
+    samtools idxstats ${bam} \\
+        | awk -F'\\t' -v OFS='\\t' 'FILENAME == ARGV[1] { n[\$1] = \$2; next } \$1 != "*" { print \$1, 0, n[\$1] + 0, 0 }' sense_counts.tmp - \\
+        > ${sid}_idxstats.tsv
     """
 }
 
@@ -970,7 +1035,7 @@ process TEMPOSEQ_AGGREGATE_COUNTS {
     mkdir -p idxstats_dir
     cp ${idxstats_files} idxstats_dir/
 
-    python3 ${projectDir}/scripts/temposeq_counts.py \\
+    python3 ${sq(projectDir)}/scripts/temposeq_counts.py \\
         --mapping ${probe_mapping} \\
         --counts_dir idxstats_dir \\
         --outfile gene_counts.csv
@@ -987,8 +1052,8 @@ workflow {
         // DIRECT MODE: count matrix provided — QC check or analysis
         // ══════════════════════════════════════════════════════════
 
-        count_ch    = Channel.fromPath(params.count_matrix)
-        metadata_ch = Channel.fromPath(params.metadata)
+        count_ch    = Channel.fromPath(params.count_matrix, checkIfExists: true)
+        metadata_ch = Channel.fromPath(params.metadata, checkIfExists: true)
 
         if (params.run_qc_only == true || params.run_qc_only == "true") {
             // QC-only mode: run PCA outlier detection, stop before analysis
@@ -1005,8 +1070,8 @@ workflow {
             }
             if (params.run_dromics == true || params.run_dromics == "true") {
                 DROMICS_ANALYSIS(
-                    Channel.fromPath(params.count_matrix),
-                    Channel.fromPath(params.metadata)
+                    Channel.fromPath(params.count_matrix, checkIfExists: true),
+                    Channel.fromPath(params.metadata, checkIfExists: true)
                 )
             }
         }
@@ -1016,15 +1081,27 @@ workflow {
         // FULL PIPELINE MODE
         // ══════════════════════════════════════════════════════════
 
-        def need_alignment = (params.aligner != "none") &&
+        def need_alignment = is_temposeq || ((params.aligner != "none") &&
                               (params.run_featurecounts || params.run_salmon ||
                               params.run_samtools_stats || params.run_strandedness ||
                               params.run_coverage_hk || params.run_coverage_full ||
                               params.run_read_distribution || params.run_picard ||
-                              params.run_qualimap == true || params.run_qualimap == "true")
+                              params.run_qualimap == true || params.run_qualimap == "true"))
+
+        if (!params.trimmed_dir && !params.fastq_dir && !params.run_download) {
+            error "No read source: set --trimmed_dir or --fastq_dir, or enable --run_download"
+        }
+
+        def findLocalFastq = { dir, candidates, sid ->
+            for (cand in candidates) {
+                def p = file("${dir}/${cand}")
+                if (p.exists()) return p
+            }
+            error "Missing FASTQ for sample '${sid}' in ${dir} (checked: ${candidates.join(', ')})"
+        }
 
         // 0. Parse metadata
-        PARSE_METADATA(Channel.fromPath(params.metadata))
+        PARSE_METADATA(Channel.fromPath(params.metadata, checkIfExists: true))
         sample_ids_ch = PARSE_METADATA.out.sample_ids.splitText().map{it.trim()}.filter{it.length()>0}
 
         // ── Get reads ──────────────────────────────────────────────────────────
@@ -1032,16 +1109,28 @@ workflow {
             log.info "📂 Using pre-trimmed FASTQs from: ${params.trimmed_dir}"
             if (params.layout == "PE") {
                 reads_ch = sample_ids_ch.map { sid ->
-                    def r1 = file("${params.trimmed_dir}/${sid}_trimmed_1.fastq.gz")
-                    def r2 = file("${params.trimmed_dir}/${sid}_trimmed_2.fastq.gz")
-                    if (!r1.exists()) r1 = file("${params.trimmed_dir}/${sid}_1.fastq.gz")
-                    if (!r2.exists()) r2 = file("${params.trimmed_dir}/${sid}_2.fastq.gz")
+                    def r1 = findLocalFastq(params.trimmed_dir, [
+                        "${sid}_trimmed_1.fastq.gz", "${sid}_trimmed_1.fq.gz",
+                        "${sid}_trimmed_1.fastq", "${sid}_trimmed_1.fq",
+                        "${sid}_1.fastq.gz", "${sid}_1.fq.gz",
+                        "${sid}_1.fastq", "${sid}_1.fq"
+                    ], sid)
+                    def r2 = findLocalFastq(params.trimmed_dir, [
+                        "${sid}_trimmed_2.fastq.gz", "${sid}_trimmed_2.fq.gz",
+                        "${sid}_trimmed_2.fastq", "${sid}_trimmed_2.fq",
+                        "${sid}_2.fastq.gz", "${sid}_2.fq.gz",
+                        "${sid}_2.fastq", "${sid}_2.fq"
+                    ], sid)
                     tuple(sid, [r1, r2])
                 }
             } else {
                 reads_ch = sample_ids_ch.map { sid ->
-                    def r = file("${params.trimmed_dir}/${sid}_trimmed.fastq.gz")
-                    if (!r.exists()) r = file("${params.trimmed_dir}/${sid}.fastq.gz")
+                    def r = findLocalFastq(params.trimmed_dir, [
+                        "${sid}_trimmed.fastq.gz", "${sid}_trimmed.fq.gz",
+                        "${sid}_trimmed.fastq", "${sid}_trimmed.fq",
+                        "${sid}.fastq.gz", "${sid}.fq.gz",
+                        "${sid}.fastq", "${sid}.fq"
+                    ], sid)
                     tuple(sid, [r])
                 }
             }
@@ -1049,14 +1138,24 @@ workflow {
             log.info "📂 Using local FASTQs from: ${params.fastq_dir}"
             if (params.layout == "PE") {
                 raw_reads_ch = sample_ids_ch.map { sid ->
-                    def r1 = file("${params.fastq_dir}/${sid}_1.fastq.gz")
-                    def r2 = file("${params.fastq_dir}/${sid}_2.fastq.gz")
+                    def r1 = findLocalFastq(params.fastq_dir, [
+                        "${sid}_1.fastq.gz", "${sid}_1.fq.gz",
+                        "${sid}_1.fastq", "${sid}_1.fq"
+                    ], sid)
+                    def r2 = findLocalFastq(params.fastq_dir, [
+                        "${sid}_2.fastq.gz", "${sid}_2.fq.gz",
+                        "${sid}_2.fastq", "${sid}_2.fq"
+                    ], sid)
                     tuple(sid, [r1, r2])
                 }
             } else {
                 raw_reads_ch = sample_ids_ch.map { sid ->
-                    def r = file("${params.fastq_dir}/${sid}.fastq.gz")
-                    if (!r.exists()) r = file("${params.fastq_dir}/${sid}_1.fastq.gz")
+                    def r = findLocalFastq(params.fastq_dir, [
+                        "${sid}.fastq.gz", "${sid}.fq.gz",
+                        "${sid}.fastq", "${sid}.fq",
+                        "${sid}_1.fastq.gz", "${sid}_1.fq.gz",
+                        "${sid}_1.fastq", "${sid}_1.fq"
+                    ], sid)
                     tuple(sid, [r])
                 }
             }
@@ -1067,10 +1166,8 @@ workflow {
                 reads_ch = raw_reads_ch
             }
         } else {
-            if (params.run_download) {
-                DOWNLOAD_SRA(sample_ids_ch)
-                raw_reads_ch = DOWNLOAD_SRA.out.fastq
-            }
+            DOWNLOAD_SRA(sample_ids_ch)
+            raw_reads_ch = DOWNLOAD_SRA.out.fastq
             if (params.run_fastp) {
                 FASTP(raw_reads_ch)
                 reads_ch = FASTP.out.trimmed_reads
@@ -1093,7 +1190,10 @@ workflow {
                 // ═══════════════════════════════════════════════════════
                 log.info "🎯 TempO-Seq mode: aligning to probe reference (not whole genome)"
 
-                manifest_ch = Channel.fromPath(params.temposeq_manifest)
+                if (!params.temposeq_manifest) {
+                    error "TempO-Seq mode requires --temposeq_manifest"
+                }
+                manifest_ch = Channel.fromPath(params.temposeq_manifest, checkIfExists: true)
                 PARSE_TEMPOSEQ_MANIFEST(manifest_ch)
                 BUILD_TEMPOSEQ_STAR_INDEX(PARSE_TEMPOSEQ_MANIFEST.out.probes_fa)
 
@@ -1117,11 +1217,18 @@ workflow {
                 // RNA-SEQ: Whole transcriptome alignment
                 // ═══════════════════════════════════════════════════════
                 if (use_star) {
-                    STAR_LOAD_GENOME()
-                    STAR_ALIGN(reads_ch, STAR_LOAD_GENOME.out.genome_loaded)
+                    if (use_shm) {
+                        STAR_LOAD_GENOME()
+                        genome_ready_ch = STAR_LOAD_GENOME.out.genome_loaded
+                    } else {
+                        genome_ready_ch = Channel.value(true)
+                    }
+                    STAR_ALIGN(reads_ch, genome_ready_ch)
                     SAMTOOLS_INDEX(STAR_ALIGN.out.bam)
                     indexed_bam_ch = SAMTOOLS_INDEX.out.indexed_bam
-                    STAR_REMOVE_GENOME(STAR_ALIGN.out.bam.collect().map { true })
+                    if (use_shm) {
+                        STAR_REMOVE_GENOME(STAR_ALIGN.out.bam.collect().map { true })
+                    }
                     QC_OUTLIER_CHECK(STAR_ALIGN.out.log_final.collect(), "star")
                 } else if (use_hisat2) {
                     HISAT2_ALIGN(reads_ch)
@@ -1141,6 +1248,9 @@ workflow {
                 INFER_STRANDEDNESS(indexed_bam_ch)
                 strand_fc_ch     = INFER_STRANDEDNESS.out.strand_fc
                 strand_salmon_ch = INFER_STRANDEDNESS.out.strand_salmon
+            } else if (!is_temposeq) {
+                strand_fc_ch     = indexed_bam_ch.map { sid, bam, bai -> tuple(sid, "0") }
+                strand_salmon_ch = reads_ch.map { sid, r -> tuple(sid, params.layout == "PE" ? "IU" : "U") }
             }
 
             if (!is_temposeq) {
@@ -1152,7 +1262,7 @@ workflow {
                     bam_strand_ch = indexed_bam_ch.join(strand_fc_ch)
                     PICARD_RNA_METRICS(
                         bam_strand_ch.map { sid, bam, bai, strand -> tuple(sid, bam, bai) },
-                        bam_strand_ch.map { sid, bam, bai, strand -> strand }
+                        bam_strand_ch.map { sid, bam, bai, strand -> strand == "UNKNOWN" ? "0" : strand }
                     )
                 }
 
@@ -1162,7 +1272,7 @@ workflow {
                         qm_strand_ch = indexed_bam_ch.join(strand_fc_ch)
                         QUALIMAP_RNASEQ(
                             qm_strand_ch.map { sid, bam, bai, strand -> tuple(sid, bam, bai) },
-                            qm_strand_ch.map { sid, bam, bai, strand -> strand }
+                            qm_strand_ch.map { sid, bam, bai, strand -> strand == "UNKNOWN" ? "0" : strand }
                         )
                     }
                 }
@@ -1172,7 +1282,9 @@ workflow {
             if (!is_temposeq && params.run_featurecounts) {
                 all_bams_ch = indexed_bam_ch.map { sid, bam, bai -> bam }.collect()
                 all_bais_ch = indexed_bam_ch.map { sid, bam, bai -> bai }.collect()
-                strand_val  = strand_fc_ch.map { sid, strand -> strand }.first()
+                strand_val  = strand_fc_ch.map { sid, strand -> strand.toString() }
+                                          .collect()
+                                          .map { calls -> consensusStrand(calls) }
                 FEATURECOUNTS(all_bams_ch, all_bais_ch, strand_val)
             }
 
@@ -1195,10 +1307,10 @@ workflow {
         }
 
         // 12. Count matrix
-        if (params.run_merge_counts && params.run_featurecounts && need_alignment) {
+        if (!is_temposeq && params.run_merge_counts && params.run_featurecounts && need_alignment) {
             MAKE_COUNT_MATRIX(FEATURECOUNTS.out.counts, PARSE_METADATA.out.metadata_csv)
         }
-        if (params.run_merge_counts && params.run_salmon && need_alignment) {
+        if (!is_temposeq && params.run_merge_counts && params.run_salmon && need_alignment) {
             MERGE_SALMON(SALMON_QUANT.out.quant_dir.collect())
         }
 
@@ -1216,17 +1328,19 @@ workflow {
                 }
                 if (params.run_samtools_stats)    { mqc_ch = mqc_ch.mix(SAMTOOLS_FLAGSTAT.out.flagstat)
                                                     mqc_ch = mqc_ch.mix(SAMTOOLS_IDXSTATS.out.idxstats) }
-                if (params.run_strandedness)      { mqc_ch = mqc_ch.mix(INFER_STRANDEDNESS.out.strand_report.map{it[1]}) }
-                if (params.run_coverage_hk)       { mqc_ch = mqc_ch.mix(GENEBODY_COVERAGE_HK.out.coverage) }
-                if (params.run_coverage_full)     { mqc_ch = mqc_ch.mix(GENEBODY_COVERAGE_FULL.out.coverage) }
-                if (params.run_read_distribution) { mqc_ch = mqc_ch.mix(READ_DISTRIBUTION.out.read_dist) }
-                if (params.run_picard)            { mqc_ch = mqc_ch.mix(PICARD_RNA_METRICS.out.metrics) }
-                if (params.run_qualimap == true || params.run_qualimap == "true") {
-                    mqc_ch = mqc_ch.mix(QUALIMAP_BAMQC.out.bamqc_dir)
-                    if (params.run_strandedness) { mqc_ch = mqc_ch.mix(QUALIMAP_RNASEQ.out.rnaseq_dir) }
+                if (!is_temposeq) {
+                    if (params.run_strandedness)      { mqc_ch = mqc_ch.mix(INFER_STRANDEDNESS.out.strand_report.map{it[1]}) }
+                    if (params.run_coverage_hk)       { mqc_ch = mqc_ch.mix(GENEBODY_COVERAGE_HK.out.coverage) }
+                    if (params.run_coverage_full)     { mqc_ch = mqc_ch.mix(GENEBODY_COVERAGE_FULL.out.coverage) }
+                    if (params.run_read_distribution) { mqc_ch = mqc_ch.mix(READ_DISTRIBUTION.out.read_dist) }
+                    if (params.run_picard)            { mqc_ch = mqc_ch.mix(PICARD_RNA_METRICS.out.metrics) }
+                    if (params.run_qualimap == true || params.run_qualimap == "true") {
+                        mqc_ch = mqc_ch.mix(QUALIMAP_BAMQC.out.bamqc_dir)
+                        if (params.run_strandedness) { mqc_ch = mqc_ch.mix(QUALIMAP_RNASEQ.out.rnaseq_dir) }
+                    }
+                    if (params.run_featurecounts)     { mqc_ch = mqc_ch.mix(FEATURECOUNTS.out.summary) }
+                    if (params.run_salmon)            { mqc_ch = mqc_ch.mix(SALMON_QUANT.out.quant_dir) }
                 }
-                if (params.run_featurecounts)     { mqc_ch = mqc_ch.mix(FEATURECOUNTS.out.summary) }
-                if (params.run_salmon)            { mqc_ch = mqc_ch.mix(SALMON_QUANT.out.quant_dir) }
             }
             if (params.run_salmon_pseudo == true || params.run_salmon_pseudo == "true") {
                 mqc_ch = mqc_ch.mix(SALMON_PSEUDO.out.quant_dir)
@@ -1236,24 +1350,55 @@ workflow {
 
         // 14-15. DESeq2 / DRomics
         // Determine which count matrix to use
+        final_counts_ch = null
         if (is_temposeq && need_alignment) {
             final_counts_ch = temposeq_counts_ch
         } else if (params.run_featurecounts && need_alignment) {
             final_counts_ch = FEATURECOUNTS.out.counts
         } else if (params.run_salmon_pseudo == true || params.run_salmon_pseudo == "true") {
             final_counts_ch = MERGE_SALMON_PSEUDO.out.gene_counts
+        } else if (params.run_salmon && need_alignment && params.run_merge_counts) {
+            final_counts_ch = MERGE_SALMON.out.counts_matrix
+        }
+
+        def wants_deg     = (params.run_deg == true || params.run_deg == "true")
+        def wants_dromics = (params.run_dromics == true || params.run_dromics == "true")
+        if ((wants_deg || wants_dromics) && final_counts_ch == null) {
+            error "DESeq2/DRomics need a count matrix: enable --run_featurecounts, --run_salmon (with --run_merge_counts) or --run_salmon_pseudo, or disable --run_deg and --run_dromics"
         }
 
         if (params.run_deg == true || params.run_deg == "true") {
-            DESEQ2_ANALYSIS(final_counts_ch, file(params.metadata))
+            DESEQ2_ANALYSIS(final_counts_ch, PARSE_METADATA.out.metadata_csv)
             if (params.run_enrichment == true || params.run_enrichment == "true") {
                 ENRICHMENT_ANALYSIS(DESEQ2_ANALYSIS.out.csvs)
             }
         }
         if (params.run_dromics == true || params.run_dromics == "true") {
-            DROMICS_ANALYSIS(final_counts_ch, file(params.metadata))
+            DROMICS_ANALYSIS(final_counts_ch, PARSE_METADATA.out.metadata_csv)
         }
     }
+}
+
+// STAR keeps the genome in kernel shared memory until told otherwise, so a
+// failed run has to release it here (STAR_REMOVE_GENOME never gets to run).
+def releaseStarGenome = {
+    if (use_star && !is_temposeq && use_shm && !direct_mode) {
+        try {
+            def tmp  = java.nio.file.Files.createTempDirectory('aracra_star_rm_').toFile()
+            def proc = ['STAR', '--genomeDir', params.star_index.toString(),
+                        '--genomeLoad', 'Remove',
+                        '--outFileNamePrefix', tmp.absolutePath + '/'].execute()
+            proc.consumeProcessOutput()
+            proc.waitForOrKill(120000)
+            tmp.deleteDir()
+        } catch (Exception e) {
+            log.warn 'Could not release the STAR shared-memory genome: ' + e.message
+        }
+    }
+}
+
+workflow.onError {
+    releaseStarGenome()
 }
 
 workflow.onComplete {
@@ -1266,16 +1411,17 @@ workflow.onComplete {
     ╚══════════════════════════════════════════════════════════╝
     """
 
+    if (!workflow.success) {
+        releaseStarGenome()
+    }
+
     if (workflow.success) {
         log.info "🧹 Cleaning up intermediate files..."
 
         def dataDir = new File("${params.outdir}/data")
-        if (dataDir.exists()) {
+        if (!direct_mode && dataDir.exists()) {
             dataDir.eachFileMatch(~/.*\.fastq$/) { it.delete() }
         }
-
-        def sraDir = new File("${System.getProperty('user.home')}/ncbi/sra")
-        if (sraDir.exists()) { sraDir.deleteDir() }
 
         if (params.cleanup_work) {
             def workDir = new File(workflow.workDir.toString())
