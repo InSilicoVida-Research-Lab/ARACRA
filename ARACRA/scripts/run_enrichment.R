@@ -68,7 +68,7 @@ finish <- function(status, reason = NULL, extra = list()) {
   if (!is.null(reason)) payload$reason <- reason
   payload <- c(payload, extra)
   write_json(payload, file.path(opt$outdir, "enrichment_summary.json"),
-             pretty = TRUE, auto_unbox = TRUE)
+             pretty = TRUE, auto_unbox = TRUE, digits = NA)
   cat("\n=== Pathway Enrichment:", status, "===\n")
   quit(status = 0)
 }
@@ -89,6 +89,20 @@ bg_df <- read.csv(opt$all_results, stringsAsFactors = FALSE)
 deg_ensembl <- unique(degs_df$ensembl_id)
 bg_ensembl  <- unique(bg_df$ensembl_id)
 cat("DEGs:", length(deg_ensembl), "| Background universe:", length(bg_ensembl), "\n")
+
+# The DESeq2 output's "ensembl_id" column is only really an ENSEMBL ID for
+# ARACRA's own whole-transcriptome pipeline. For symbol-keyed input (TempO-Seq
+# and other targeted panels), run_deseq2.R's resolve_gene_symbols() leaves it
+# as the original gene symbol (e.g. "DDIT3") -- and every database below
+# (GO's keyType="ENSEMBL", KEGG/Reactome's Entrez lookup, MSigDB's
+# ensembl_gene join) requires a real ENSEMBL ID, so all of them would
+# silently match zero genes. Resolve a proper ENSEMBL ID wherever the input
+# isn't already one, same fix as run_dromics.R's pathway-mapping step.
+deg_ensembl_resolved <- resolve_ensembl_ids(deg_ensembl)
+bg_ensembl_resolved  <- resolve_ensembl_ids(bg_ensembl)
+deg_ensembl <- unique(na.omit(ifelse(!is.na(deg_ensembl_resolved), deg_ensembl_resolved, deg_ensembl)))
+bg_ensembl  <- unique(na.omit(ifelse(!is.na(bg_ensembl_resolved),  bg_ensembl_resolved,  bg_ensembl)))
+cat("ENSEMBL-resolved: ", length(deg_ensembl), "DEGs /", length(bg_ensembl), "background\n")
 
 # ENSEMBL -> ENTREZID (KEGG and Reactome index by Entrez, not Ensembl)
 deg_entrez <- tryCatch(
